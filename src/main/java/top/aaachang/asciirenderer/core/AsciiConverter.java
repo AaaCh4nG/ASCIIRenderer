@@ -13,7 +13,7 @@ import java.util.Objects;
 public final class AsciiConverter {
 
     /** Width / height ratio of a typical monospace terminal cell (e.g. 8x16 pixels). */
-    public static final double CHAR_ASPECT = 0.5;
+    public static final float CHAR_ASPECT = 0.5f;
 
     private static final float LUMA_R = 0.2126f;
     private static final float LUMA_G = 0.7152f;
@@ -30,13 +30,24 @@ public final class AsciiConverter {
      * aspect ratio as the source image.
      */
     public static int rowsFor(int columns, int imageWidth, int imageHeight) {
+        return rowsFor(columns, imageWidth, imageHeight, CHAR_ASPECT);
+    }
+
+    /**
+     * Number of character rows needed so that the character grid keeps the source image's aspect
+     * ratio for the given character cell width/height ratio.
+     */
+    public static int rowsFor(int columns, int imageWidth, int imageHeight, float charAspect) {
         if (columns <= 0) {
             throw new IllegalArgumentException("columns must be positive");
+        }
+        if (!(charAspect > 0.0f) || Float.isInfinite(charAspect)) {
+            throw new IllegalArgumentException("charAspect must be positive and finite");
         }
         if (imageWidth <= 0 || imageHeight <= 0) {
             return 1;
         }
-        long rows = Math.round(columns * ((double) imageHeight / imageWidth) * CHAR_ASPECT);
+        long rows = Math.round(columns * ((double) imageHeight / imageWidth) * charAspect);
         if (rows < 1) {
             return 1;
         }
@@ -54,20 +65,33 @@ public final class AsciiConverter {
         }
 
         int columns = settings.columns();
-        int rows = rowsFor(columns, srcWidth, srcHeight);
+        int rows = rowsFor(columns, srcWidth, srcHeight, settings.charAspect());
         char[] ramp = settings.charset().ramp();
         int levels = ramp.length;
+        int cells = columns * rows;
 
-        char[] outChars = new char[columns * rows];
-        int[] outColors = new int[columns * rows];
+        char[] outChars = new char[cells];
+        int[] outColors = new int[cells];
+        float[] cellR = new float[cells];
+        float[] cellG = new float[cells];
+        float[] cellB = new float[cells];
+        float[] luminanceGrid = new float[cells];
 
         float brightness = settings.brightness();
         float contrast = settings.contrast();
+        float saturation = settings.saturation();
+        boolean rotateHue = settings.hue() != 0.0f && settings.hue() != 360.0f;
+        float hueCos = 1.0f;
+        float hueSin = 0.0f;
+        if (rotateHue) {
+            double radians = Math.toRadians(settings.hue());
+            hueCos = (float) Math.cos(radians);
+            hueSin = (float) Math.sin(radians);
+        }
         boolean invert = settings.invert();
-        Palette palette = settings.palette();
-        boolean trueColor = palette.isTrueColor();
-        int lowRgb = palette.lowRgb();
-        int highRgb = palette.highRgb();
+        Orientation orientation = settings.orientation();
+        boolean flipX = orientation.flipX();
+        boolean flipY = orientation.flipY();
 
         for (int row = 0; row < rows; row++) {
             int y0 = (int) ((long) row * srcHeight / rows);
@@ -94,8 +118,14 @@ public final class AsciiConverter {
 
                 for (int sy = 0; sy < sampleRows; sy++) {
                     int py = y0 + (int) (((2L * sy + 1) * cellHeight) / (2L * sampleRows));
+                    if (flipY) {
+                        py = srcHeight - 1 - py;
+                    }
                     for (int sx = 0; sx < sampleCols; sx++) {
                         int px = x0 + (int) (((2L * sx + 1) * cellWidth) / (2L * sampleCols));
+                        if (flipX) {
+                            px = srcWidth - 1 - px;
+                        }
                         int rgb = image.getRGB(px, py);
                         sumR += (rgb >> 16) & 0xFF;
                         sumG += (rgb >> 8) & 0xFF;
@@ -109,6 +139,28 @@ public final class AsciiConverter {
                 float g = (sumG * scale - 0.5f) * contrast + 0.5f + brightness;
                 float b = (sumB * scale - 0.5f) * contrast + 0.5f + brightness;
 
+                if (saturation != 1.0f) {
+                    float luma = LUMA_R * r + LUMA_G * g + LUMA_B * b;
+                    r = luma + (r - luma) * saturation;
+                    g = luma + (g - luma) * saturation;
+                    b = luma + (b - luma) * saturation;
+                }
+
+                if (rotateHue) {
+                    float nr = (0.213f + hueCos * 0.787f - hueSin * 0.213f) * r
+                            + (0.715f - hueCos * 0.715f - hueSin * 0.715f) * g
+                            + (0.072f - hueCos * 0.072f + hueSin * 0.928f) * b;
+                    float ng = (0.213f - hueCos * 0.213f + hueSin * 0.143f) * r
+                            + (0.715f + hueCos * 0.285f + hueSin * 0.140f) * g
+                            + (0.072f - hueCos * 0.072f - hueSin * 0.283f) * b;
+                    float nb = (0.213f - hueCos * 0.213f - hueSin * 0.787f) * r
+                            + (0.715f - hueCos * 0.715f + hueSin * 0.715f) * g
+                            + (0.072f + hueCos * 0.928f + hueSin * 0.072f) * b;
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                }
+
                 if (invert) {
                     r = 1.0f - r;
                     g = 1.0f - g;
@@ -119,23 +171,106 @@ public final class AsciiConverter {
                 g = clamp01(g);
                 b = clamp01(b);
 
-                float luminance = LUMA_R * r + LUMA_G * g + LUMA_B * b;
-                int level = Math.round(luminance * (levels - 1));
-                if (level < 0) {
-                    level = 0;
-                } else if (level >= levels) {
-                    level = levels - 1;
+                int index = row * columns + col;
+                cellR[index] = r;
+                cellG[index] = g;
+                cellB[index] = b;
+                luminanceGrid[index] = LUMA_R * r + LUMA_G * g + LUMA_B * b;
+            }
+        }
+
+        float edgeEnhance = settings.edgeEnhance();
+        if (edgeEnhance > 0.0f) {
+            luminanceGrid = applyEdgeEnhance(luminanceGrid, rows, columns, edgeEnhance);
+        }
+
+        float[] diffuse = settings.dither() ? new float[cells] : null;
+        Palette palette = settings.palette();
+        boolean trueColor = palette.isTrueColor();
+        int lowRgb = palette.lowRgb();
+        int highRgb = palette.highRgb();
+
+        for (int row = 0; row < rows; row++) {
+            int rowOffset = row * columns;
+            for (int col = 0; col < columns; col++) {
+                int index = rowOffset + col;
+                float luminance = luminanceGrid[index];
+                int level;
+                if (diffuse != null) {
+                    float adjusted = clamp01(luminance + diffuse[index]);
+                    level = Math.round(adjusted * (levels - 1));
+                    if (level < 0) {
+                        level = 0;
+                    } else if (level >= levels) {
+                        level = levels - 1;
+                    }
+                    if (levels > 1) {
+                        float error = adjusted - level / (float) (levels - 1);
+                        if (col + 1 < columns) {
+                            diffuse[index + 1] += error * (7.0f / 16.0f);
+                        }
+                        if (row + 1 < rows) {
+                            int below = index + columns;
+                            if (col > 0) {
+                                diffuse[below - 1] += error * (3.0f / 16.0f);
+                            }
+                            diffuse[below] += error * (5.0f / 16.0f);
+                            if (col + 1 < columns) {
+                                diffuse[below + 1] += error * (1.0f / 16.0f);
+                            }
+                        }
+                    }
+                } else {
+                    level = Math.round(luminance * (levels - 1));
+                    if (level < 0) {
+                        level = 0;
+                    } else if (level >= levels) {
+                        level = levels - 1;
+                    }
                 }
 
-                int index = row * columns + col;
                 outChars[index] = ramp[level];
                 outColors[index] = trueColor
-                        ? boostedArgb(r, g, b)
+                        ? boostedArgb(cellR[index], cellG[index], cellB[index])
                         : lerpRgb(lowRgb, highRgb, luminance);
             }
         }
 
-        return new AsciiFrame(columns, rows, outChars, outColors);
+        return new AsciiFrame(columns, rows, outChars, outColors, settings.charAspect());
+    }
+
+    /**
+     * Blends each cell's luminance with its Sobel edge magnitude. Flat areas fade towards black
+     * (spaces) so strong outlines stand out like line art.
+     */
+    private static float[] applyEdgeEnhance(float[] luminance, int rows, int columns, float weight) {
+        float[] result = new float[luminance.length];
+        float keep = 1.0f - weight;
+        for (int row = 0; row < rows; row++) {
+            int r0 = Math.max(0, row - 1);
+            int r2 = Math.min(rows - 1, row + 1);
+            int rowOffset = row * columns;
+            int top = r0 * columns;
+            int bottom = r2 * columns;
+            for (int col = 0; col < columns; col++) {
+                int c0 = Math.max(0, col - 1);
+                int c2 = Math.min(columns - 1, col + 1);
+                float tl = luminance[top + c0];
+                float tc = luminance[top + col];
+                float tr = luminance[top + c2];
+                float ml = luminance[rowOffset + c0];
+                float mr = luminance[rowOffset + c2];
+                float bl = luminance[bottom + c0];
+                float bc = luminance[bottom + col];
+                float br = luminance[bottom + c2];
+                float gx = -tl - 2.0f * ml - bl + tr + 2.0f * mr + br;
+                float gy = -tl - 2.0f * tc - tr + bl + 2.0f * bc + br;
+                float magnitude = clamp01((float) Math.sqrt(gx * gx + gy * gy) * 0.25f);
+                int index = rowOffset + col;
+                result[index] = clamp01(luminance[index] * keep + magnitude * weight);
+            }
+        }
+        return result;
     }
 
     private static float clamp01(float value) {

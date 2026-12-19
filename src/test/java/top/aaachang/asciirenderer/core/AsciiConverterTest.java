@@ -128,6 +128,121 @@ class AsciiConverterTest {
     }
 
     @Test
+    void hueRotationShiftsColor() {
+        BufferedImage red = solid(64, 36, new Color(255, 0, 0));
+        AsciiFrame rotated = AsciiConverter.convert(red, RenderSettings.defaults().withHue(120f));
+        int color = rotated.colorAt(0, 0);
+        int r = (color >> 16) & 0xFF;
+        int g = (color >> 8) & 0xFF;
+        int b = color & 0xFF;
+        assertTrue(g > r && g > b, "red rotated 120° should turn green-dominant: " + r + "," + g + "," + b);
+
+        AsciiFrame unchanged = AsciiConverter.convert(red, RenderSettings.defaults().withHue(360f));
+        assertEquals(0xFFFF0000, unchanged.colorAt(0, 0));
+    }
+
+    @Test
+    void edgeEnhanceEmphasizesBoundariesAndDarkensFlatAreas() {
+        BufferedImage halves = new BufferedImage(40, 20, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = halves.createGraphics();
+        try {
+            g.setColor(Color.BLACK);
+            g.fillRect(0, 0, 20, 20);
+            g.setColor(Color.WHITE);
+            g.fillRect(20, 0, 20, 20);
+        } finally {
+            g.dispose();
+        }
+        AsciiFrame frame = AsciiConverter.convert(halves,
+                RenderSettings.defaults().withColumns(40).withEdgeEnhance(1f));
+        assertEquals(10, frame.rows());
+        assertEquals(' ', frame.charAt(5, 2));
+        assertEquals(' ', frame.charAt(5, 37));
+        assertNotEquals(' ', frame.charAt(5, 19));
+        assertNotEquals(' ', frame.charAt(5, 20));
+    }
+
+    @Test
+    void orientationMirrorsAndFlipsPicture() {
+        BufferedImage image = new BufferedImage(40, 40, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = image.createGraphics();
+        try {
+            g.setColor(Color.WHITE);
+            g.fillRect(0, 0, 20, 20);
+            g.setColor(Color.BLACK);
+            g.fillRect(20, 0, 20, 40);
+            g.setColor(new Color(128, 128, 128));
+            g.fillRect(0, 20, 20, 20);
+        } finally {
+            g.dispose();
+        }
+        RenderSettings base = RenderSettings.defaults().withColumns(40);
+        AsciiFrame normal = AsciiConverter.convert(image, base);
+        assertEquals(20, normal.rows());
+        assertEquals('@', normal.charAt(1, 1));
+        assertEquals(' ', normal.charAt(1, 38));
+        assertEquals('+', normal.charAt(18, 1));
+
+        AsciiFrame mirrored = AsciiConverter.convert(image, base.withOrientation(Orientation.MIRROR_HORIZONTAL));
+        assertEquals(' ', mirrored.charAt(1, 1));
+        assertEquals('@', mirrored.charAt(1, 38));
+        assertEquals('+', mirrored.charAt(18, 38));
+
+        AsciiFrame flipped = AsciiConverter.convert(image, base.withOrientation(Orientation.FLIP_VERTICAL));
+        assertEquals('+', flipped.charAt(1, 1));
+        assertEquals('@', flipped.charAt(18, 1));
+        assertEquals(' ', flipped.charAt(1, 38));
+
+        AsciiFrame rotated = AsciiConverter.convert(image, base.withOrientation(Orientation.ROTATE_180));
+        assertEquals('+', rotated.charAt(1, 38));
+        assertEquals('@', rotated.charAt(18, 38));
+        assertEquals(' ', rotated.charAt(1, 1));
+    }
+
+    @Test
+    void zeroSaturationProducesGrayscaleColor() {
+        BufferedImage red = solid(64, 36, new Color(200, 100, 100));
+        AsciiFrame gray = AsciiConverter.convert(red, RenderSettings.defaults().withSaturation(0f));
+        int rgba = gray.colorAt(0, 0);
+        int r = (rgba >> 16) & 0xFF;
+        int g = (rgba >> 8) & 0xFF;
+        int b = rgba & 0xFF;
+        assertEquals(r, g);
+        assertEquals(g, b);
+
+        AsciiFrame vivid = AsciiConverter.convert(red, RenderSettings.defaults());
+        int vividColor = vivid.colorAt(0, 0);
+        assertTrue(((vividColor >> 16) & 0xFF) > ((vividColor >> 8) & 0xFF));
+    }
+
+    @Test
+    void ditherSpreadsBrightnessErrorAcrossCells() {
+        BufferedImage nearBlack = solid(40, 1, new Color(10, 10, 10));
+        AsciiFrame plain = AsciiConverter.convert(nearBlack,
+                RenderSettings.defaults().withColumns(40));
+        AsciiFrame dithered = AsciiConverter.convert(nearBlack,
+                RenderSettings.defaults().withColumns(40).withDither(true));
+        for (char c : plain.chars()) {
+            assertEquals(' ', c);
+        }
+        assertTrue(dithered.line(0).indexOf('.') >= 0);
+    }
+
+    @Test
+    void charAspectControlsRowsAndIsStoredOnFrame() {
+        assertEquals(56, AsciiConverter.rowsFor(100, 1920, 1080, 1.0f));
+        BufferedImage gray = solid(320, 180, Color.GRAY);
+        AsciiFrame wide = AsciiConverter.convert(gray,
+                RenderSettings.defaults().withColumns(80).withCharAspect(0.8f));
+        AsciiFrame square = AsciiConverter.convert(gray,
+                RenderSettings.defaults().withColumns(80));
+        assertEquals(36, wide.rows());
+        assertEquals(23, square.rows());
+        assertEquals(0.8f, wide.charAspect());
+        assertEquals(0.5f, square.charAspect());
+    }
+
+    @Test
     void asciiFrameExposesTextAndValidatesShape() {
         AsciiFrame frame = new AsciiFrame(3, 2,
                 new char[]{'a', 'b', 'c', 'd', 'e', 'f'},

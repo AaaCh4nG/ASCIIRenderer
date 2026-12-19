@@ -189,6 +189,7 @@ public final class PlayerEngine implements AutoCloseable {
             while (!closing) {
                 Command command = commands.poll();
                 if (command != null) {
+                    command = coalesceRepeats(command);
                     if (!safeHandle(command)) {
                         break;
                     }
@@ -198,6 +199,7 @@ public final class PlayerEngine implements AutoCloseable {
                 if (grabber == null || !playing) {
                     // Idle or paused: sleep until something happens.
                     command = commands.take();
+                    command = coalesceRepeats(command);
                     if (!safeHandle(command)) {
                         break;
                     }
@@ -220,6 +222,20 @@ public final class PlayerEngine implements AutoCloseable {
             playing = false;
             closeGrabber();
         }
+    }
+
+    /** Drops queued commands that have already been superseded by a newer one of the same kind. */
+    private Command coalesceRepeats(Command command) {
+        if (command instanceof SettingsCmd) {
+            while (commands.peek() instanceof SettingsCmd) {
+                command = commands.poll();
+            }
+        } else if (command instanceof SeekCmd) {
+            while (commands.peek() instanceof SeekCmd) {
+                command = commands.poll();
+            }
+        }
+        return command;
     }
 
     private boolean safeHandle(Command command) {
@@ -500,6 +516,7 @@ public final class PlayerEngine implements AutoCloseable {
             long slice = Math.min(remaining, MAX_WAIT_SLICE_NANOS);
             Command command = commands.poll(slice, TimeUnit.NANOSECONDS);
             if (command != null) {
+                command = coalesceRepeats(command);
                 if (!safeHandle(command)) {
                     return false;
                 }

@@ -1,6 +1,5 @@
 package top.aaachang.asciirenderer.ui;
 
-import top.aaachang.asciirenderer.core.AsciiConverter;
 import top.aaachang.asciirenderer.core.AsciiFrame;
 
 import javax.swing.JComponent;
@@ -133,11 +132,12 @@ public final class AsciiCanvas extends JComponent {
         }
 
         // Fit the grid without distorting the character cells.
+        float charAspect = ascii.charAspect();
         double cellHeight = Math.min(
                 availableHeight / rows,
-                (availableWidth / cols) / AsciiConverter.CHAR_ASPECT);
+                (availableWidth / cols) / charAspect);
         cellHeight *= 0.96;
-        double cellWidth = cellHeight * AsciiConverter.CHAR_ASPECT;
+        double cellWidth = cellHeight * charAspect;
         double gridWidth = cellWidth * cols;
         double gridHeight = cellHeight * rows;
         double originX = (width - gridWidth) / 2.0;
@@ -220,10 +220,10 @@ public final class AsciiCanvas extends JComponent {
         float y = height - pillHeight - 26.0f;
 
         RoundRectangle2D pill = new RoundRectangle2D.Float(x, y, pillWidth, pillHeight, pillHeight, pillHeight);
-        g2.setColor(new Color(7, 10, 13, 224));
+        g2.setColor(new Color(15, 15, 15, 235));
         g2.fill(pill);
-        g2.setColor(Theme.ACCENT);
-        g2.setStroke(new BasicStroke(1.2f));
+        g2.setColor(Theme.BORDER_STRONG);
+        g2.setStroke(new BasicStroke(1.0f));
         g2.draw(pill);
 
         g2.setColor(Theme.TEXT);
@@ -234,73 +234,38 @@ public final class AsciiCanvas extends JComponent {
     // ------------------------------------------------------------------ placeholder
 
     private void paintPlaceholder(Graphics2D g2, int width, int height) {
-        int margin = 18;
-        int bracket = 22;
-
-        // Corner brackets give the empty state a "viewfinder" feel.
-        g2.setColor(Theme.BORDER_STRONG);
-        g2.setStroke(new BasicStroke(1.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-        drawBracket(g2, margin, margin, bracket, 1, 1);
-        drawBracket(g2, width - margin, margin, bracket, -1, 1);
-        drawBracket(g2, margin, height - margin, bracket, 1, -1);
-        drawBracket(g2, width - margin, height - margin, bracket, -1, -1);
-
-        // Top HUD labels.
-        g2.setFont(Theme.mono(11, Font.BOLD));
-        g2.setColor(Theme.DIM);
-        g2.drawString("ASCII://" + hudLabel, margin + 12, margin + 18);
-        String topRight = "DROP FILE  /  RENDER LIVE";
-        FontMetrics hudMetrics = g2.getFontMetrics();
-        g2.drawString(topRight, width - margin - 12 - hudMetrics.stringWidth(topRight), margin + 18);
-
-        // Centered icon, headline and hint.
         int centerX = width / 2;
-        int iconSize = 92;
-        int iconY = Math.max(margin + 44, height / 2 - 92);
+        int iconSize = 64;
+        int iconY = Math.max(24, height / 2 - 84);
         RoundRectangle2D iconBox = new RoundRectangle2D.Float(
-                centerX - iconSize / 2.0f, iconY, iconSize, iconSize, 24.0f, 24.0f);
-        g2.setColor(new Color(0x0E151C));
+                centerX - iconSize / 2.0f, iconY, iconSize, iconSize, 18.0f, 18.0f);
+        g2.setColor(new Color(0x161616));
         g2.fill(iconBox);
         g2.setColor(Theme.BORDER_STRONG);
-        g2.setStroke(new BasicStroke(1.2f));
+        g2.setStroke(new BasicStroke(1.0f));
         g2.draw(iconBox);
 
-        Color iconColor = "ERROR".equals(hudLabel) ? Theme.DANGER : Theme.ACCENT;
+        Color iconColor = "ERROR".equals(hudLabel) ? Theme.DANGER : Theme.TEXT;
         float cx = centerX;
         float cy = iconY + iconSize / 2.0f;
         Path2D.Float triangle = new Path2D.Float();
-        triangle.moveTo(cx - 9.0f, cy - 15.0f);
-        triangle.lineTo(cx - 9.0f, cy + 15.0f);
-        triangle.lineTo(cx + 16.0f, cy);
+        triangle.moveTo(cx - 6.0f, cy - 10.0f);
+        triangle.lineTo(cx - 6.0f, cy + 10.0f);
+        triangle.lineTo(cx + 11.0f, cy);
         triangle.closePath();
         g2.setColor(iconColor);
         g2.fill(triangle);
 
-        Font titleFont = Theme.ui(Math.max(15, Math.min(21, width / 44)), Font.BOLD);
+        Font titleFont = Theme.ui(Math.max(15, Math.min(20, width / 46)), Font.BOLD);
         g2.setFont(titleFont);
         FontMetrics titleMetrics = g2.getFontMetrics();
         g2.setColor(Theme.TEXT);
-        int titleY = iconY + iconSize + 42;
+        int titleY = iconY + iconSize + 36;
         g2.drawString(placeholderTitle, (width - titleMetrics.stringWidth(placeholderTitle)) / 2, titleY);
 
         g2.setFont(Theme.ui(13, Font.PLAIN));
         FontMetrics hintMetrics = g2.getFontMetrics();
         g2.setColor(Theme.MUTED);
-        g2.drawString(placeholderHint, (width - hintMetrics.stringWidth(placeholderHint)) / 2, titleY + 26);
-
-        // Bottom format strip.
-        g2.setFont(Theme.mono(11, Font.PLAIN));
-        FontMetrics footMetrics = g2.getFontMetrics();
-        g2.setColor(Theme.DIM);
-        String foot = "MP4  /  MOV  /  AVI  /  MKV  /  WEBM  /  FLV  /  GIF";
-        int footY = height - margin - 16;
-        if (footY > titleY + 52) {
-            g2.drawString(foot, (width - footMetrics.stringWidth(foot)) / 2, footY);
-        }
-    }
-
-    private static void drawBracket(Graphics2D g2, int x, int y, int length, int dirX, int dirY) {
-        g2.drawLine(x, y, x + dirX * length, y);
-        g2.drawLine(x, y, x, y + dirY * length);
+        g2.drawString(placeholderHint, (width - hintMetrics.stringWidth(placeholderHint)) / 2, titleY + 24);
     }
 }

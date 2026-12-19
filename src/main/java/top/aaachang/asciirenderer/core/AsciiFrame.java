@@ -10,8 +10,13 @@ public final class AsciiFrame {
     private final int rows;
     private final char[] chars;
     private final int[] colors;
+    private final float charAspect;
 
     public AsciiFrame(int columns, int rows, char[] chars, int[] colors) {
+        this(columns, rows, chars, colors, AsciiConverter.CHAR_ASPECT);
+    }
+
+    public AsciiFrame(int columns, int rows, char[] chars, int[] colors, float charAspect) {
         if (columns <= 0 || rows <= 0) {
             throw new IllegalArgumentException("columns and rows must be positive");
         }
@@ -19,10 +24,14 @@ public final class AsciiFrame {
         if (chars == null || colors == null || chars.length != cells || colors.length != cells) {
             throw new IllegalArgumentException("chars/colors must contain exactly " + cells + " entries");
         }
+        if (!(charAspect > 0.0f) || Float.isInfinite(charAspect)) {
+            throw new IllegalArgumentException("charAspect must be positive and finite");
+        }
         this.columns = columns;
         this.rows = rows;
         this.chars = chars;
         this.colors = colors;
+        this.charAspect = charAspect;
     }
 
     public int columns() {
@@ -31,6 +40,11 @@ public final class AsciiFrame {
 
     public int rows() {
         return rows;
+    }
+
+    /** Width / height ratio of one character cell used when this frame was rendered. */
+    public float charAspect() {
+        return charAspect;
     }
 
     /**

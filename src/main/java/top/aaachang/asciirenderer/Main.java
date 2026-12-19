@@ -12,13 +12,15 @@ import java.awt.event.WindowEvent;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 
 /**
  * Application entry point.
  *
- * <p>Usage: {@code java ... top.aaachang.asciirenderer.Main [video-file]}. A file can also be
- * opened from the UI, passed via drag &amp; drop, or with Ctrl+O.</p>
+ * <p>Usage: {@code java ... top.aaachang.asciirenderer.Main [video-file ...]}. Files can also be
+ * opened from the UI (multi-select), passed via drag &amp; drop, or with Ctrl+O.</p>
  */
 public final class Main {
 
@@ -41,13 +43,19 @@ public final class Main {
                     }
                 });
                 frame.setVisible(true);
-                if (args.length > 0 && args[0] != null && !args[0].isBlank()) {
+                List<Path> videos = new ArrayList<>();
+                for (String arg : args) {
+                    if (arg == null || arg.isBlank()) {
+                        continue;
+                    }
                     try {
-                        Path video = Paths.get(args[0]);
-                        frame.openVideo(video);
+                        videos.add(Paths.get(arg));
                     } catch (InvalidPathException ignored) {
                         // Ignore malformed command-line paths.
                     }
+                }
+                if (!videos.isEmpty()) {
+                    frame.importVideos(videos);
                 }
             } catch (Throwable t) {
                 t.printStackTrace();

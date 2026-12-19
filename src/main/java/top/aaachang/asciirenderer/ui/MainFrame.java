@@ -1,7 +1,10 @@
 package top.aaachang.asciirenderer.ui;
 
 import top.aaachang.asciirenderer.core.AsciiFrame;
+import top.aaachang.asciirenderer.core.AsciiVideoExporter;
 import top.aaachang.asciirenderer.core.CharsetPreset;
+import top.aaachang.asciirenderer.core.CommandScriptGenerator;
+import top.aaachang.asciirenderer.core.Orientation;
 import top.aaachang.asciirenderer.core.Palette;
 import top.aaachang.asciirenderer.core.PlayerEngine;
 import top.aaachang.asciirenderer.core.RenderSettings;
@@ -12,25 +15,32 @@ import javax.swing.ActionMap;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
+import javax.swing.DefaultListModel;
 import javax.swing.InputMap;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JComponent;
+import javax.swing.JDialog;
 import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JProgressBar;
 import javax.swing.JRootPane;
+import javax.swing.JScrollPane;
 import javax.swing.JSlider;
 import javax.swing.KeyStroke;
+import javax.swing.ListCellRenderer;
+import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
 import javax.swing.Timer;
 import javax.swing.TransferHandler;
 import javax.swing.WindowConstants;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
 import java.awt.Dimension;
@@ -39,7 +49,6 @@ import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
-import java.awt.GridBagLayout;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
 import java.awt.datatransfer.DataFlavor;
@@ -53,6 +62,7 @@ import java.awt.image.BufferedImage;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,6 +80,8 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
     private final PlayerEngine engine;
     private final AsciiCanvas canvas;
     private final Timer applyTimer;
+    private final Timer seekTimer;
+    private long pendingSeekUs = -1L;
 
     private long activeGeneration = -1L;
     private VideoInfo currentInfo;
@@ -78,12 +90,22 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
     private PlayerEngine.State uiState = PlayerEngine.State.EMPTY;
     private boolean syncingUi;
     private boolean disposed;
+    private boolean settingsDirty;
+    private boolean syncingSettings;
     private File lastDirectory;
 
     // Header
     private ElidedLabel fileNameLabel;
     private JLabel metaLabel;
     private PillButton openButton;
+    private PillButton exportButton;
+    private PillButton scriptButton;
+
+    // Playlist
+    private RoundedPanel playlistCard;
+    private DefaultListModel<Path> playlistModel;
+    private JList<Path> playlistList;
+    private Path activePlaylistPath;
 
     // Transport
     private PillButton playButton;
@@ -95,14 +117,24 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
 
     // Sidebar
     private JSlider columnsSlider;
+    private JSlider charAspectSlider;
     private JSlider brightnessSlider;
     private JSlider contrastSlider;
+    private JSlider hueSlider;
+    private JSlider saturationSlider;
+    private JSlider edgeSlider;
     private JLabel columnsValueLabel;
+    private JLabel charAspectValueLabel;
     private JLabel brightnessValueLabel;
     private JLabel contrastValueLabel;
+    private JLabel hueValueLabel;
+    private JLabel saturationValueLabel;
+    private JLabel edgeValueLabel;
     private JComboBox<CharsetPreset> charsetCombo;
     private JComboBox<Palette> paletteCombo;
+    private JComboBox<Orientation> orientationCombo;
     private JCheckBox invertCheck;
+    private JCheckBox ditherCheck;
 
     // Latest-frame coalescing between the decode thread and the EDT.
     private final AtomicReference<FrameUpdate> pendingFrame = new AtomicReference<>();
@@ -127,8 +159,29 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
 
         engine = new PlayerEngine(this);
         canvas = new AsciiCanvas();
-        applyTimer = new Timer(45, e -> applySettingsFromControls());
-        applyTimer.setRepeats(false);
+        Timer throttle = new Timer(30, null);
+        throttle.addActionListener(e -> {
+            if (settingsDirty) {
+                settingsDirty = false;
+                applySettingsFromControls();
+                throttle.restart();
+            }
+        });
+        throttle.setRepeats(false);
+        applyTimer = throttle;
+
+        Timer seekThrottle = new Timer(40, null);
+        seekThrottle.addActionListener(e -> {
+            if (pendingSeekUs >= 0L) {
+                long target = pendingSeekUs;
+                pendingSeekUs = -1L;
+                lastPositionUs = target;
+                engine.seekToMicros(target);
+                seekThrottle.restart();
+            }
+        });
+        seekThrottle.setRepeats(false);
+        seekTimer = seekThrottle;
 
         setContentPane(buildRoot());
         bindKeys();
@@ -154,6 +207,8 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
             @Override
             public void windowClosing(WindowEvent e) {
                 disposed = true;
+                applyTimer.stop();
+                seekTimer.stop();
                 pendingFrame.set(null);
                 shutdownEngineAsync();
             }
@@ -191,20 +246,13 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         brand.setOpaque(false);
         brand.setLayout(new BoxLayout(brand, BoxLayout.Y_AXIS));
 
-        JLabel logo = new JLabel("<html><font color='#C9F56A'>ASCII</font>"
-                + "<font color='#44515E'>//</font>"
-                + "<font color='#EAF0F5'>RENDERER</font></html>");
-        logo.setFont(Theme.mono(21, Font.BOLD));
+        JLabel logo = new JLabel("ASCIIRenderer");
+        logo.setFont(Theme.mono(20, Font.BOLD));
+        logo.setForeground(Theme.TEXT);
         logo.setAlignmentX(Component.LEFT_ALIGNMENT);
-
-        JLabel tagline = new JLabel("VIDEO  /  CHARACTER STREAM");
-        tagline.setFont(Theme.mono(10, Font.PLAIN));
-        tagline.setForeground(Theme.DIM);
-        tagline.setAlignmentX(Component.LEFT_ALIGNMENT);
-
+        brand.add(Box.createVerticalGlue());
         brand.add(logo);
-        brand.add(Box.createVerticalStrut(1));
-        brand.add(tagline);
+        brand.add(Box.createVerticalGlue());
 
         JPanel fileBox = new JPanel();
         fileBox.setOpaque(false);
@@ -233,9 +281,26 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         openButton.setToolTipText("打开视频文件 (Ctrl+O)");
         openButton.addActionListener(e -> chooseVideoFile());
 
-        JPanel right = new JPanel(new GridBagLayout());
+        exportButton = neutralButton("导出视频", 92);
+        exportButton.setToolTipText("按当前画面设置将当前视频导出为视频文件");
+        exportButton.setEnabled(false);
+        exportButton.addActionListener(e -> chooseExportVideo());
+
+        scriptButton = neutralButton("生成脚本", 92);
+        scriptButton.setToolTipText("生成可在命令行终端中播放当前视频的可执行脚本");
+        scriptButton.setEnabled(false);
+        scriptButton.addActionListener(e -> chooseCommandScript());
+
+        PillButton aboutButton = neutralButton("关于", 64);
+        aboutButton.setToolTipText("关于 ASCIIRenderer");
+        aboutButton.addActionListener(e -> showAbout());
+
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         right.setOpaque(false);
+        right.add(scriptButton);
+        right.add(exportButton);
         right.add(openButton);
+        right.add(aboutButton);
 
         header.add(brand, BorderLayout.WEST);
         header.add(fileBox, BorderLayout.CENTER);
@@ -247,19 +312,104 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         JPanel stage = new JPanel(new BorderLayout(16, 0));
         stage.setBackground(Theme.BG);
         stage.setBorder(BorderFactory.createEmptyBorder(16, 16, 14, 16));
+        stage.add(buildPlaylist(), BorderLayout.WEST);
         stage.add(canvas, BorderLayout.CENTER);
-        stage.add(buildSidebar(), BorderLayout.EAST);
+
+        JScrollPane sidebarScroll = new JScrollPane(buildSidebar(),
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        sidebarScroll.setBorder(BorderFactory.createEmptyBorder());
+        sidebarScroll.setOpaque(false);
+        sidebarScroll.getViewport().setOpaque(false);
+        sidebarScroll.getVerticalScrollBar().setUnitIncrement(16);
+        sidebarScroll.setPreferredSize(new Dimension(260, 560));
+        stage.add(sidebarScroll, BorderLayout.EAST);
         return stage;
+    }
+
+    private JComponent buildPlaylist() {
+        RoundedPanel card = new RoundedPanel(null, Theme.SIDEBAR, Theme.BORDER, 18f);
+        card.setLayout(new BorderLayout(0, 10));
+        card.setBorder(BorderFactory.createEmptyBorder(16, 12, 12, 12));
+        card.setPreferredSize(new Dimension(220, 560));
+
+        JLabel title = sectionLabel("播放列表");
+        title.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 0));
+        card.add(title, BorderLayout.NORTH);
+
+        playlistModel = new DefaultListModel<>();
+        playlistList = new PlaylistList(playlistModel);
+        playlistList.setOpaque(false);
+        playlistList.setFocusable(false);
+        playlistList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        playlistList.setFixedCellHeight(40);
+        playlistList.setCellRenderer(new PlaylistRenderer());
+        playlistList.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        playlistList.addListSelectionListener(e -> {
+            if (e.getValueIsAdjusting()) {
+                return;
+            }
+            Path selected = playlistList.getSelectedValue();
+            if (selected == null || selected.equals(activePlaylistPath)) {
+                return;
+            }
+            openVideo(selected);
+        });
+        playlistList.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (!SwingUtilities.isLeftMouseButton(e)) {
+                    return;
+                }
+                int index = playlistList.locationToIndex(e.getPoint());
+                if (index < 0) {
+                    return;
+                }
+                java.awt.Rectangle bounds = playlistList.getCellBounds(index, index);
+                if (bounds == null || !bounds.contains(e.getPoint())) {
+                    return;
+                }
+                Path clicked = playlistModel.getElementAt(index);
+                // Selection does not change when the failed item is clicked again; allow retrying it.
+                if (clicked.equals(activePlaylistPath)
+                        && (uiState == PlayerEngine.State.ERROR || uiState == PlayerEngine.State.EMPTY)) {
+                    openVideo(clicked);
+                }
+            }
+        });
+
+        JScrollPane scroll = new JScrollPane(playlistList,
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        scroll.setBorder(BorderFactory.createEmptyBorder());
+        scroll.setOpaque(false);
+        scroll.getViewport().setOpaque(false);
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        card.add(scroll, BorderLayout.CENTER);
+
+        playlistCard = card;
+        card.setVisible(false);
+        return card;
+    }
+
+    private void addToPlaylist(Path absolute) {
+        if (playlistModel.contains(absolute)) {
+            return;
+        }
+        playlistModel.addElement(absolute);
+        if (playlistCard != null && !playlistCard.isVisible()) {
+            playlistCard.setVisible(true);
+            revalidate();
+        }
     }
 
     private JComponent buildSidebar() {
         RoundedPanel side = new RoundedPanel(null, Theme.SIDEBAR, Theme.BORDER, 18f);
         side.setLayout(new BoxLayout(side, BoxLayout.Y_AXIS));
         side.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
-        side.setPreferredSize(new Dimension(282, 560));
 
-        side.add(sectionLabel("01", "画面渲染"));
-        side.add(Box.createVerticalStrut(4));
+        side.add(buildSidebarHeader());
+        side.add(Box.createVerticalStrut(12));
 
         columnsValueLabel = valueLabel();
         columnsValueLabel.setText(RenderSettings.DEFAULT_COLUMNS + " 列");
@@ -274,7 +424,32 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         side.add(columnsSlider);
         side.add(Box.createVerticalStrut(10));
 
-        side.add(fieldLabel("字符集 / CHARSET"));
+        charAspectValueLabel = valueLabel();
+        charAspectValueLabel.setText(String.format(Locale.ROOT, "%.2f", RenderSettings.DEFAULT_CHAR_ASPECT));
+        side.add(controlHeader("字符宽高比", charAspectValueLabel));
+        charAspectSlider = styledSlider(
+                Math.round(RenderSettings.MIN_CHAR_ASPECT * 100f),
+                Math.round(RenderSettings.MAX_CHAR_ASPECT * 100f),
+                Math.round(RenderSettings.DEFAULT_CHAR_ASPECT * 100f));
+        charAspectSlider.setToolTipText("单个字符的宽高比，越大字符越宽、同列数下行数越多");
+        charAspectSlider.addChangeListener(e -> {
+            charAspectValueLabel.setText(String.format(Locale.ROOT, "%.2f", charAspectSlider.getValue() / 100.0));
+            scheduleApply();
+        });
+        side.add(charAspectSlider);
+        side.add(Box.createVerticalStrut(10));
+
+        side.add(fieldLabel("画面方向"));
+        side.add(Box.createVerticalStrut(5));
+        orientationCombo = new JComboBox<>(Orientation.values());
+        orientationCombo.setSelectedItem(Orientation.NORMAL);
+        styleCombo(orientationCombo);
+        orientationCombo.setToolTipText("对源画面进行水平镜像、垂直翻转或旋转 180°");
+        orientationCombo.addActionListener(e -> scheduleApply());
+        side.add(orientationCombo);
+        side.add(Box.createVerticalStrut(10));
+
+        side.add(fieldLabel("字符集"));
         side.add(Box.createVerticalStrut(5));
         charsetCombo = new JComboBox<>(CharsetPreset.values());
         charsetCombo.setSelectedItem(CharsetPreset.CLASSIC);
@@ -284,7 +459,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         side.add(charsetCombo);
         side.add(Box.createVerticalStrut(10));
 
-        side.add(fieldLabel("配色 / PALETTE"));
+        side.add(fieldLabel("配色"));
         side.add(Box.createVerticalStrut(5));
         paletteCombo = new JComboBox<>(Palette.values());
         paletteCombo.setSelectedItem(Palette.TRUE_COLOR);
@@ -317,39 +492,80 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
             scheduleApply();
         });
         side.add(contrastSlider);
+        side.add(Box.createVerticalStrut(8));
+
+        hueValueLabel = valueLabel();
+        hueValueLabel.setText("0°");
+        side.add(controlHeader("色相", hueValueLabel));
+        hueSlider = styledSlider(
+                Math.round(RenderSettings.MIN_HUE),
+                Math.round(RenderSettings.MAX_HUE), 0);
+        hueSlider.setToolTipText("旋转色相角度（仅原色配色下可见）");
+        hueSlider.addChangeListener(e -> {
+            hueValueLabel.setText(hueSlider.getValue() + "°");
+            scheduleApply();
+        });
+        side.add(hueSlider);
+        side.add(Box.createVerticalStrut(8));
+
+        saturationValueLabel = valueLabel();
+        saturationValueLabel.setText("100%");
+        side.add(controlHeader("饱和度", saturationValueLabel));
+        saturationSlider = styledSlider(
+                Math.round(RenderSettings.MIN_SATURATION * 100f),
+                Math.round(RenderSettings.MAX_SATURATION * 100f), 100);
+        saturationSlider.setToolTipText("0% 为灰度，越高色彩越浓（仅原色配色下可见）");
+        saturationSlider.addChangeListener(e -> {
+            saturationValueLabel.setText(saturationSlider.getValue() + "%");
+            scheduleApply();
+        });
+        side.add(saturationSlider);
+        side.add(Box.createVerticalStrut(8));
+
+        edgeValueLabel = valueLabel();
+        edgeValueLabel.setText("0%");
+        side.add(controlHeader("边缘强化", edgeValueLabel));
+        edgeSlider = styledSlider(
+                Math.round(RenderSettings.MIN_EDGE_ENHANCE * 100f),
+                Math.round(RenderSettings.MAX_EDGE_ENHANCE * 100f), 0);
+        edgeSlider.setToolTipText("按 Sobel 边缘强度选择字符，越高越接近线稿效果");
+        edgeSlider.addChangeListener(e -> {
+            edgeValueLabel.setText(edgeSlider.getValue() + "%");
+            scheduleApply();
+        });
+        side.add(edgeSlider);
         side.add(Box.createVerticalStrut(10));
 
-        invertCheck = styledCheckBox("反相显示  Invert");
+        invertCheck = styledCheckBox("反相显示");
         invertCheck.setToolTipText("把明暗对调：亮处留白，暗处用密字符 (I)");
         invertCheck.addActionListener(e -> scheduleApply());
         side.add(invertCheck);
 
+        ditherCheck = styledCheckBox("抖动处理");
+        ditherCheck.setToolTipText("Floyd–Steinberg 误差扩散，让明暗过渡更平滑");
+        ditherCheck.addActionListener(e -> scheduleApply());
+        side.add(ditherCheck);
+
         side.add(Box.createVerticalGlue());
-
-        RoundedPanel tips = new RoundedPanel(null, Theme.TIP_BG, Theme.BORDER, 12f);
-        tips.setLayout(new BoxLayout(tips, BoxLayout.Y_AXIS));
-        tips.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
-        tips.setAlignmentX(Component.LEFT_ALIGNMENT);
-        tips.setPreferredSize(new Dimension(230, 136));
-        tips.setMaximumSize(new Dimension(Integer.MAX_VALUE, 146));
-
-        JLabel tipsLabel = new JLabel("<html>"
-                + "<font color='#8492A0'><b>快捷键 / SHORTCUTS</b></font><br><br>"
-                + "<font color='#C9F56A'><b>SPACE</b></font>　播放 / 暂停<br>"
-                + "<font color='#C9F56A'><b>← →</b></font>　后退 / 前进 5 秒<br>"
-                + "<font color='#C9F56A'><b>↑ ↓</b></font>　调整字符列数<br>"
-                + "<font color='#C9F56A'><b>O</b></font> 打开　"
-                + "<font color='#C9F56A'><b>S</b></font> 停止　"
-                + "<font color='#C9F56A'><b>L</b></font> 循环　"
-                + "<font color='#C9F56A'><b>I</b></font> 反相"
-                + "</html>");
-        tipsLabel.setFont(Theme.ui(12, Font.PLAIN));
-        tipsLabel.setForeground(Theme.TEXT_SOFT);
-        tipsLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        tips.add(tipsLabel);
-
-        side.add(tips);
         return side;
+    }
+
+    private JComponent buildSidebarHeader() {
+        JPanel row = new JPanel(new BorderLayout(8, 0));
+        row.setOpaque(false);
+        row.setAlignmentX(Component.LEFT_ALIGNMENT);
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
+        row.add(sectionLabel("画面设置"), BorderLayout.WEST);
+
+        PillButton resetButton = new PillButton("重置", Theme.PANEL_ALT, Theme.BORDER,
+                Theme.BORDER_STRONG, Theme.TEXT_SOFT);
+        resetButton.setFont(Theme.ui(11, Font.BOLD));
+        resetButton.setBorder(BorderFactory.createEmptyBorder(2, 12, 2, 12));
+        resetButton.setPreferredSize(new Dimension(56, 26));
+        resetButton.setToolTipText("将所有画面设置恢复为默认值");
+        resetButton.addActionListener(e -> resetSettings());
+        row.add(resetButton, BorderLayout.EAST);
+        return row;
     }
 
     private JComponent buildTransport() {
@@ -368,8 +584,8 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         playButton.setToolTipText("播放 / 暂停 (Space)");
         playButton.addActionListener(e -> togglePlay());
 
-        stopButton = new PillButton("停止", Theme.PANEL_ALT, Theme.BORDER_STRONG,
-                new Color(0x33424F), Theme.TEXT);
+        stopButton = new PillButton("停止", Theme.PANEL_ALT, Theme.BORDER,
+                Theme.BORDER_STRONG, Theme.TEXT);
         stopButton.setPreferredSize(new Dimension(76, 38));
         stopButton.setToolTipText("停止并回到开头 (S)");
         stopButton.addActionListener(e -> requestStop());
@@ -413,7 +629,11 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
             int value = timeSlider.getValue();
             long previewUs = Math.round(durationUs * (value / 1000.0));
             currentTimeLabel.setText(formatTime(previewUs));
-            if (!timeSlider.getValueIsAdjusting()) {
+            if (timeSlider.getValueIsAdjusting()) {
+                previewSeek(previewUs);
+            } else {
+                seekTimer.stop();
+                pendingSeekUs = -1L;
                 lastPositionUs = previewUs;
                 engine.seekToMicros(previewUs);
             }
@@ -422,7 +642,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
         right.setOpaque(false);
         right.setBorder(BorderFactory.createEmptyBorder(0, 14, 0, 0));
-        loopCheck = styledCheckBox("循环播放  Loop");
+        loopCheck = styledCheckBox("循环播放");
         loopCheck.setToolTipText("循环播放 (L)");
         loopCheck.addActionListener(e -> engine.setLoop(loopCheck.isSelected()));
         right.add(loopCheck);
@@ -433,13 +653,22 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         return south;
     }
 
-    private static JLabel sectionLabel(String index, String title) {
-        JLabel label = new JLabel("<html><font color='#C9F56A'><b>" + index + "</b></font>&nbsp;&nbsp;"
-                + "<font color='#8C99A8'><b>" + title + "</b></font></html>");
-        label.setFont(Theme.ui(12, Font.BOLD));
+    private static PillButton neutralButton(String text, int width) {
+        PillButton button = new PillButton(text, Theme.PANEL_ALT, Theme.BORDER,
+                Theme.BORDER_STRONG, Theme.TEXT);
+        button.setFont(Theme.ui(12, Font.BOLD));
+        button.setBorder(BorderFactory.createEmptyBorder(4, 12, 4, 12));
+        button.setPreferredSize(new Dimension(width, 38));
+        return button;
+    }
+
+    private static JLabel sectionLabel(String title) {
+        JLabel label = new JLabel(title);
+        label.setFont(Theme.ui(13, Font.BOLD));
+        label.setForeground(Theme.TEXT);
         label.setAlignmentX(Component.LEFT_ALIGNMENT);
         label.setBorder(BorderFactory.createEmptyBorder(0, 1, 0, 0));
-        label.setMaximumSize(new Dimension(Integer.MAX_VALUE, 20));
+        label.setMaximumSize(new Dimension(Integer.MAX_VALUE, 22));
         return label;
     }
 
@@ -508,26 +737,91 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
 
     // ------------------------------------------------------------------ settings
 
+    private void previewSeek(long targetUs) {
+        pendingSeekUs = targetUs;
+        if (!seekTimer.isRunning()) {
+            pendingSeekUs = -1L;
+            lastPositionUs = targetUs;
+            engine.seekToMicros(targetUs);
+            seekTimer.start();
+        }
+    }
+
     private void scheduleApply() {
-        applyTimer.restart();
+        if (syncingSettings) {
+            return;
+        }
+        settingsDirty = true;
+        if (!applyTimer.isRunning()) {
+            // Apply the first change immediately for instant feedback, then throttle the
+            // remaining slider updates that arrive while the user keeps dragging.
+            settingsDirty = false;
+            applySettingsFromControls();
+            applyTimer.start();
+        }
     }
 
     private void applySettingsFromControls() {
         if (disposed) {
             return;
         }
+        engine.setSettings(currentRenderSettings());
+    }
+
+    private RenderSettings currentRenderSettings() {
         CharsetPreset charset = charsetCombo.getSelectedItem() instanceof CharsetPreset preset
                 ? preset : CharsetPreset.CLASSIC;
         Palette palette = paletteCombo.getSelectedItem() instanceof Palette selected
                 ? selected : Palette.TRUE_COLOR;
-        RenderSettings settings = new RenderSettings(
+        Orientation orientation = orientationCombo.getSelectedItem() instanceof Orientation selectedOrientation
+                ? selectedOrientation : Orientation.NORMAL;
+        return new RenderSettings(
                 columnsSlider.getValue(),
                 charset,
                 palette,
                 brightnessSlider.getValue() / 100.0f,
                 contrastSlider.getValue() / 100.0f,
-                invertCheck.isSelected());
-        engine.setSettings(settings);
+                invertCheck.isSelected(),
+                hueSlider.getValue(),
+                saturationSlider.getValue() / 100.0f,
+                ditherCheck.isSelected(),
+                edgeSlider.getValue() / 100.0f,
+                charAspectSlider.getValue() / 100.0f,
+                orientation);
+    }
+
+    private void resetSettings() {
+        RenderSettings defaults = RenderSettings.defaults();
+        syncingSettings = true;
+        try {
+            columnsSlider.setValue(defaults.columns());
+            charAspectSlider.setValue(Math.round(defaults.charAspect() * 100f));
+            orientationCombo.setSelectedItem(defaults.orientation());
+            charsetCombo.setSelectedItem(defaults.charset());
+            paletteCombo.setSelectedItem(defaults.palette());
+            brightnessSlider.setValue(Math.round(defaults.brightness() * 100f));
+            contrastSlider.setValue(Math.round(defaults.contrast() * 100f));
+            hueSlider.setValue(Math.round(defaults.hue()));
+            saturationSlider.setValue(Math.round(defaults.saturation() * 100f));
+            edgeSlider.setValue(Math.round(defaults.edgeEnhance() * 100f));
+            invertCheck.setSelected(defaults.invert());
+            ditherCheck.setSelected(defaults.dither());
+        } finally {
+            syncingSettings = false;
+        }
+        refreshSettingLabels();
+        scheduleApply();
+    }
+
+    private void refreshSettingLabels() {
+        columnsValueLabel.setText(columnsSlider.getValue() + " 列");
+        charAspectValueLabel.setText(String.format(Locale.ROOT, "%.2f", charAspectSlider.getValue() / 100.0));
+        int brightness = brightnessSlider.getValue();
+        brightnessValueLabel.setText((brightness > 0 ? "+" : "") + brightness);
+        contrastValueLabel.setText(contrastSlider.getValue() + "%");
+        hueValueLabel.setText(hueSlider.getValue() + "°");
+        saturationValueLabel.setText(saturationSlider.getValue() + "%");
+        edgeValueLabel.setText(edgeSlider.getValue() + "%");
     }
 
     // ------------------------------------------------------------------ actions & keys
@@ -620,18 +914,53 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
 
     private void chooseVideoFile() {
         JFileChooser chooser = new JFileChooser(lastDirectory);
-        chooser.setDialogTitle("选择要渲染的视频文件");
+        chooser.setDialogTitle("选择要渲染的视频文件（可多选）");
+        chooser.setMultiSelectionEnabled(true);
         chooser.setAcceptAllFileFilterUsed(true);
         chooser.setFileFilter(new FileNameExtensionFilter(
                 "视频文件 (MP4, MOV, AVI, MKV, WebM, FLV, GIF ...)",
                 "mp4", "mov", "m4v", "avi", "mkv", "webm", "flv", "wmv", "mpg", "mpeg", "ts", "gif"));
         if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-            File selected = chooser.getSelectedFile();
-            if (selected != null) {
-                lastDirectory = selected.getParentFile();
-                openVideo(selected.toPath());
+            File[] selected = chooser.getSelectedFiles();
+            if (selected != null && selected.length > 0) {
+                lastDirectory = selected[0].getParentFile();
+                List<Path> paths = new ArrayList<>(selected.length);
+                for (File file : selected) {
+                    paths.add(file.toPath());
+                }
+                importVideos(paths);
             }
         }
+    }
+
+    /**
+     * Adds every existing file to the playlist and starts playing the first one.
+     */
+    public void importVideos(List<Path> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return;
+        }
+        List<Path> valid = new ArrayList<>();
+        for (Path path : paths) {
+            if (path == null) {
+                continue;
+            }
+            Path absolute = path.toAbsolutePath().normalize();
+            if (Files.isRegularFile(absolute)) {
+                valid.add(absolute);
+                addToPlaylist(absolute);
+            }
+        }
+        if (valid.isEmpty()) {
+            Path first = paths.get(0);
+            if (first != null) {
+                JOptionPane.showMessageDialog(this,
+                        "找不到视频文件：\n" + first.toAbsolutePath().normalize(),
+                        "ASCIIRenderer", JOptionPane.WARNING_MESSAGE);
+            }
+            return;
+        }
+        openVideo(valid.get(0));
     }
 
     public void openVideo(Path path) {
@@ -644,6 +973,10 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
                     "ASCIIRenderer", JOptionPane.WARNING_MESSAGE);
             return;
         }
+
+        addToPlaylist(absolute);
+        activePlaylistPath = absolute;
+        playlistList.setSelectedValue(absolute, true);
 
         pendingFrame.set(null);
         currentInfo = null;
@@ -693,11 +1026,15 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
                 try {
                     Object data = support.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
                     if (data instanceof List<?> files) {
+                        List<Path> paths = new ArrayList<>();
                         for (Object item : files) {
                             if (item instanceof File file && file.isFile()) {
-                                openVideo(file.toPath());
-                                return true;
+                                paths.add(file.toPath());
                             }
+                        }
+                        if (!paths.isEmpty()) {
+                            importVideos(paths);
+                            return true;
                         }
                     }
                 } catch (Exception ignored) {
@@ -706,6 +1043,314 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
                 return false;
             }
         };
+    }
+
+    // ------------------------------------------------------------------ export & about
+
+    private void chooseExportVideo() {
+        if (currentInfo == null) {
+            return;
+        }
+        JFileChooser chooser = new JFileChooser(lastDirectory);
+        chooser.setDialogTitle("导出 ASCII 视频");
+        FileNameExtensionFilter mp4 = new FileNameExtensionFilter("MP4 视频 (*.mp4)", "mp4");
+        FileNameExtensionFilter mov = new FileNameExtensionFilter("MOV 视频 (*.mov)", "mov");
+        FileNameExtensionFilter mkv = new FileNameExtensionFilter("MKV 视频 (*.mkv)", "mkv");
+        FileNameExtensionFilter avi = new FileNameExtensionFilter("AVI 视频 (*.avi)", "avi");
+        FileNameExtensionFilter webm = new FileNameExtensionFilter("WebM 视频 (*.webm)", "webm");
+        FileNameExtensionFilter gif = new FileNameExtensionFilter("GIF 动图 (*.gif)", "gif");
+        FileNameExtensionFilter[] filters = {mp4, mov, mkv, avi, webm, gif};
+        chooser.setAcceptAllFileFilterUsed(false);
+        for (FileNameExtensionFilter filter : filters) {
+            chooser.addChoosableFileFilter(filter);
+        }
+        chooser.setFileFilter(mp4);
+        String base = stripExtension(currentInfo.fileName());
+        chooser.setSelectedFile(new File(chooser.getCurrentDirectory(), base + "_ascii.mp4"));
+        chooser.addPropertyChangeListener(JFileChooser.FILE_FILTER_CHANGED_PROPERTY, evt -> {
+            if (!(evt.getNewValue() instanceof FileNameExtensionFilter filter)
+                    || filter.getExtensions().length == 0) {
+                return;
+            }
+            File current = chooser.getSelectedFile();
+            if (current == null) {
+                return;
+            }
+            String wanted = filter.getExtensions()[0];
+            String name = current.getName();
+            int dot = name.lastIndexOf('.');
+            String next;
+            if (dot <= 0) {
+                next = name + "." + wanted;
+            } else {
+                String existing = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+                boolean supported = existing.equals("mp4") || existing.equals("mov") || existing.equals("mkv")
+                        || existing.equals("avi") || existing.equals("webm") || existing.equals("gif");
+                next = supported && !existing.equals(wanted)
+                        ? name.substring(0, dot + 1) + wanted : name;
+            }
+            if (!next.equals(name)) {
+                File parent = current.getParentFile();
+                chooser.setSelectedFile(parent == null ? new File(next) : new File(parent, next));
+            }
+        });
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File selected = chooser.getSelectedFile();
+        if (selected == null) {
+            return;
+        }
+        String extension = ".mp4";
+        for (FileNameExtensionFilter filter : filters) {
+            if (filter == chooser.getFileFilter()) {
+                extension = "." + filter.getExtensions()[0];
+                break;
+            }
+        }
+        Path target = ensureExtension(selected.toPath(), extension);
+        if (!confirmOverwrite(target)) {
+            return;
+        }
+        Path parent = target.getParent();
+        if (parent != null) {
+            lastDirectory = parent.toFile();
+        }
+        startExport(currentInfo.path(), target, currentRenderSettings());
+    }
+
+    private void startExport(Path source, Path target, RenderSettings settings) {
+        JDialog dialog = new JDialog(this, "导出视频", true);
+        dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        dialog.setResizable(false);
+
+        JPanel content = new JPanel(new BorderLayout(0, 14));
+        content.setBackground(Theme.SIDEBAR);
+        content.setBorder(BorderFactory.createEmptyBorder(20, 24, 16, 24));
+
+        JLabel status = new JLabel("正在渲染并编码…");
+        status.setFont(Theme.ui(13, Font.BOLD));
+        status.setForeground(Theme.TEXT);
+
+        JProgressBar bar = new JProgressBar(0, 1000);
+        bar.setValue(0);
+        bar.setStringPainted(true);
+        bar.setString("0%");
+        bar.setForeground(Theme.ACCENT);
+        bar.setBackground(Theme.PANEL_ALT);
+        bar.setFont(Theme.mono(11, Font.BOLD));
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        PillButton cancelButton = neutralButton("取消", 76);
+        cancelButton.setPreferredSize(new Dimension(76, 32));
+        cancelButton.addActionListener(e -> {
+            cancelled.set(true);
+            cancelButton.setEnabled(false);
+            status.setText("正在取消…");
+        });
+        JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        bottom.setOpaque(false);
+        bottom.add(cancelButton);
+
+        content.add(status, BorderLayout.NORTH);
+        content.add(bar, BorderLayout.CENTER);
+        content.add(bottom, BorderLayout.SOUTH);
+        dialog.setContentPane(content);
+        dialog.setSize(380, 150);
+        dialog.setLocationRelativeTo(this);
+
+        SwingWorker<Boolean, Integer> worker = new SwingWorker<>() {
+            @Override
+            protected Boolean doInBackground() throws Exception {
+                return AsciiVideoExporter.export(source, target, settings,
+                        progress -> publish((int) Math.round(progress * 1000.0)),
+                        cancelled::get);
+            }
+
+            @Override
+            protected void process(java.util.List<Integer> chunks) {
+                int value = chunks.get(chunks.size() - 1);
+                if (value < 0) {
+                    bar.setIndeterminate(true);
+                    bar.setString("处理中…");
+                    return;
+                }
+                if (bar.isIndeterminate()) {
+                    bar.setIndeterminate(false);
+                }
+                bar.setValue(value);
+                bar.setString((value / 10) + "%");
+            }
+
+            @Override
+            protected void done() {
+                dialog.dispose();
+                String message;
+                int messageType;
+                try {
+                    boolean ok = get();
+                    if (ok) {
+                        message = "导出完成：\n" + target.toAbsolutePath().normalize();
+                        messageType = JOptionPane.INFORMATION_MESSAGE;
+                    } else {
+                        message = "已取消导出。";
+                        messageType = JOptionPane.INFORMATION_MESSAGE;
+                    }
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    message = "导出失败：" + describeError(cause);
+                    messageType = JOptionPane.ERROR_MESSAGE;
+                }
+                String finalMessage = message;
+                int finalType = messageType;
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
+                        MainFrame.this, finalMessage, "ASCIIRenderer", finalType));
+            }
+        };
+        worker.execute();
+        dialog.setVisible(true);
+    }
+
+    private void chooseCommandScript() {
+        if (currentInfo == null) {
+            return;
+        }
+        String ext = CommandScriptGenerator.defaultExtension();
+        boolean windows = ".bat".equals(ext);
+        JFileChooser chooser = new JFileChooser(lastDirectory);
+        chooser.setDialogTitle("生成命令行播放脚本");
+        chooser.setAcceptAllFileFilterUsed(true);
+        chooser.setFileFilter(new FileNameExtensionFilter(
+                windows ? "Windows 批处理脚本 (*.bat, *.cmd)" : "Shell 脚本 (*.sh)",
+                windows ? "bat" : "sh"));
+        String base = stripExtension(currentInfo.fileName());
+        chooser.setSelectedFile(new File(chooser.getCurrentDirectory(), base + "_ascii" + ext));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File selected = chooser.getSelectedFile();
+        if (selected == null) {
+            return;
+        }
+        Path target = ensureExtension(selected.toPath(), ext);
+        if (!confirmOverwrite(target)) {
+            return;
+        }
+        Path parent = target.getParent();
+        if (parent != null) {
+            lastDirectory = parent.toFile();
+        }
+        startScriptGeneration(currentInfo.path(), target, currentRenderSettings());
+    }
+
+    private void startScriptGeneration(Path video, Path target, RenderSettings settings) {
+        JDialog dialog = new JDialog(this, "生成命令行脚本", true);
+        dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        dialog.setResizable(false);
+
+        JPanel content = new JPanel(new BorderLayout(0, 14));
+        content.setBackground(Theme.SIDEBAR);
+        content.setBorder(BorderFactory.createEmptyBorder(20, 24, 16, 24));
+
+        JLabel status = new JLabel("正在生成命令行脚本…");
+        status.setFont(Theme.ui(13, Font.BOLD));
+        status.setForeground(Theme.TEXT);
+
+        JProgressBar bar = new JProgressBar(0, 100);
+        bar.setValue(0);
+        bar.setStringPainted(true);
+        bar.setString("0%");
+        bar.setForeground(Theme.ACCENT);
+        bar.setBackground(Theme.PANEL_ALT);
+        bar.setFont(Theme.mono(11, Font.BOLD));
+
+        content.add(status, BorderLayout.NORTH);
+        content.add(bar, BorderLayout.CENTER);
+        dialog.setContentPane(content);
+        dialog.setSize(360, 130);
+        dialog.setLocationRelativeTo(this);
+
+        SwingWorker<Boolean, Integer> worker = new SwingWorker<>() {
+            @Override
+            protected Boolean doInBackground() throws Exception {
+                publish(20);
+                Thread.sleep(120);
+                publish(60);
+                CommandScriptGenerator.write(video, settings, target);
+                publish(100);
+                return true;
+            }
+
+            @Override
+            protected void process(java.util.List<Integer> chunks) {
+                int value = chunks.get(chunks.size() - 1);
+                bar.setValue(value);
+                bar.setString(value + "%");
+            }
+
+            @Override
+            protected void done() {
+                dialog.dispose();
+                String message;
+                int messageType;
+                try {
+                    get();
+                    message = "已生成命令行脚本：\n" + target.toAbsolutePath().normalize()
+                            + "\n\n执行该文件即可在终端中以 ASCII 字符播放当前视频。";
+                    messageType = JOptionPane.INFORMATION_MESSAGE;
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    message = "生成脚本失败：" + describeError(cause);
+                    messageType = JOptionPane.ERROR_MESSAGE;
+                }
+                String finalMessage = message;
+                int finalType = messageType;
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
+                        MainFrame.this, finalMessage, "ASCIIRenderer", finalType));
+            }
+        };
+        worker.execute();
+        dialog.setVisible(true);
+    }
+
+    private void showAbout() {
+        JOptionPane.showMessageDialog(this,
+                "ASCIIRenderer\n\n将视频渲染为纯 ASCII 字符画\n\n由AaaCh4nG开发",
+                "关于 ASCIIRenderer", JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    private boolean confirmOverwrite(Path target) {
+        if (!Files.exists(target)) {
+            return true;
+        }
+        int choice = JOptionPane.showConfirmDialog(this,
+                "文件已存在：\n" + target + "\n\n是否覆盖？", "ASCIIRenderer",
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        return choice == JOptionPane.YES_OPTION;
+    }
+
+    private static Path ensureExtension(Path path, String defaultExtension) {
+        String name = path.getFileName() == null ? "" : path.getFileName().toString();
+        if (name.lastIndexOf('.') < 0) {
+            String fileName = name + defaultExtension;
+            Path parent = path.getParent();
+            return parent == null ? Path.of(fileName) : parent.resolve(fileName);
+        }
+        return path;
+    }
+
+    private static String stripExtension(String name) {
+        if (name == null || name.isBlank()) {
+            return "video";
+        }
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static String describeError(Throwable t) {
+        String message = t.getMessage();
+        String type = t.getClass().getSimpleName();
+        return message == null || message.isBlank() ? type : type + ": " + message;
     }
 
     // ------------------------------------------------------------------ engine callbacks
@@ -856,6 +1501,12 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         playButton.setEnabled(loaded);
         stopButton.setEnabled(loaded);
         timeSlider.setEnabled(loaded && durationUs > 0L);
+        if (exportButton != null) {
+            exportButton.setEnabled(loaded);
+        }
+        if (scriptButton != null) {
+            scriptButton.setEnabled(loaded);
+        }
     }
 
     private void updateTimeline(long positionMicros) {
@@ -909,7 +1560,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         try {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            g.setColor(new Color(0x0C1217));
+            g.setColor(Theme.BG);
             g.fillRoundRect(2, 2, 60, 60, 18, 18);
             g.setColor(Theme.ACCENT);
             g.setFont(Theme.mono(38, Font.BOLD));
@@ -923,6 +1574,101 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
     }
 
     // ------------------------------------------------------------------ helper widgets
+
+    private static String elideText(String text, FontMetrics fm, int available) {
+        if (text == null) {
+            return "";
+        }
+        if (available <= 0 || fm.stringWidth(text) <= available) {
+            return text;
+        }
+        String ellipsis = "…";
+        int ellipsisWidth = fm.stringWidth(ellipsis);
+        int length = text.length();
+        while (length > 0 && fm.stringWidth(text.substring(0, length)) + ellipsisWidth > available) {
+            length--;
+        }
+        return text.substring(0, length) + ellipsis;
+    }
+
+    /**
+     * JList that ignores presses/clicks outside any cell so clicking the empty area below the
+     * rows cannot select (and switch to) the nearest row.
+     */
+    private static final class PlaylistList extends JList<Path> {
+
+        private static final long serialVersionUID = 1L;
+
+        PlaylistList(javax.swing.ListModel<Path> model) {
+            super(model);
+        }
+
+        @Override
+        protected void processMouseEvent(MouseEvent e) {
+            int id = e.getID();
+            if (id == MouseEvent.MOUSE_PRESSED || id == MouseEvent.MOUSE_CLICKED) {
+                int index = locationToIndex(e.getPoint());
+                if (index < 0) {
+                    return;
+                }
+                java.awt.Rectangle bounds = getCellBounds(index, index);
+                if (bounds == null || !bounds.contains(e.getPoint())) {
+                    return;
+                }
+            }
+            super.processMouseEvent(e);
+        }
+    }
+
+    /**
+     * Renders one playlist row: file name, with a highlighted background and accent bar when active.
+     */
+    private static final class PlaylistRenderer extends JPanel implements ListCellRenderer<Path> {
+
+        private static final long serialVersionUID = 1L;
+
+        private String text = "";
+        private boolean active;
+
+        PlaylistRenderer() {
+            setOpaque(false);
+        }
+
+        @Override
+        public Component getListCellRendererComponent(JList<? extends Path> list, Path value,
+                int index, boolean isSelected, boolean cellHasFocus) {
+            Path name = value.getFileName();
+            this.text = name == null ? value.toString() : name.toString();
+            this.active = isSelected;
+            return this;
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,
+                        RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                int width = getWidth();
+                int height = getHeight();
+                if (active) {
+                    g2.setColor(Theme.PANEL_ALT);
+                    g2.fillRoundRect(0, 2, width, height - 4, 10, 10);
+                    g2.setColor(Theme.TEXT);
+                    g2.fillRoundRect(0, 10, 3, height - 20, 3, 3);
+                }
+                g2.setFont(Theme.ui(12, active ? Font.BOLD : Font.PLAIN));
+                FontMetrics fm = g2.getFontMetrics();
+                String shown = elideText(text, fm, width - 18);
+                g2.setColor(active ? Theme.TEXT : Theme.TEXT_SOFT);
+                int y = (height - fm.getHeight()) / 2 + fm.getAscent();
+                g2.drawString(shown, 11, y);
+            } finally {
+                g2.dispose();
+            }
+        }
+    }
 
     /**
      * JLabel that clips long file names with an ellipsis instead of widening the header.
@@ -964,17 +1710,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
             try {
                 g2.setFont(getFont());
                 FontMetrics fm = g2.getFontMetrics();
-                int available = getWidth();
-                String shown = text;
-                if (available > 0 && fm.stringWidth(shown) > available) {
-                    String ellipsis = "…";
-                    int ellipsisWidth = fm.stringWidth(ellipsis);
-                    int length = shown.length();
-                    while (length > 0 && fm.stringWidth(shown.substring(0, length)) + ellipsisWidth > available) {
-                        length--;
-                    }
-                    shown = shown.substring(0, length) + ellipsis;
-                }
+                String shown = elideText(text, fm, getWidth());
                 g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
                 g2.setColor(getForeground());
                 int y = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
