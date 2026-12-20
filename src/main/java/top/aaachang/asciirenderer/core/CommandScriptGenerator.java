@@ -15,12 +15,21 @@ import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Writes an executable script that launches {@link TerminalPlayer} with a fixed video file and
  * render-settings snapshot. Windows targets get a {@code .bat} file, other targets a {@code .sh}.
+ *
+ * <p>When the application runs from a packaged distribution (the app jar lives in
+ * {@code <root>/app} next to {@code <root>/runtime}), the script references the bundled runtime
+ * and jars through paths relative to the script and may only be written inside that distribution
+ * root. During development it falls back to the current Java installation and classpath.</p>
  */
 public final class CommandScriptGenerator {
+
+    private static final String APP_DIR = "app";
+    private static final String RUNTIME_DIR = "runtime";
 
     private CommandScriptGenerator() {
     }
@@ -44,8 +53,80 @@ public final class CommandScriptGenerator {
         return isWindows();
     }
 
+    /**
+     * Returns the root directory of the packaged distribution currently running, or {@code null}
+     * when running from a development build (target/classes, IDE, etc.).
+     */
+    public static Path distributionRoot() {
+        try {
+            var source = TerminalPlayer.class.getProtectionDomain().getCodeSource();
+            if (source == null || source.getLocation() == null) {
+                return null;
+            }
+            Path location = Paths.get(source.getLocation().toURI()).toAbsolutePath().normalize();
+            Path appDir = Files.isDirectory(location) ? location : location.getParent();
+            if (appDir == null || appDir.getFileName() == null
+                    || !APP_DIR.equals(appDir.getFileName().toString())) {
+                return null;
+            }
+            Path root = appDir.getParent();
+            if (root == null) {
+                return null;
+            }
+            Path runtimeJava = root.resolve(RUNTIME_DIR).resolve("bin")
+                    .resolve(isWindows() ? "java.exe" : "java");
+            if (Files.isRegularFile(runtimeJava)) {
+                return root;
+            }
+        } catch (Throwable ignored) {
+            // Not running from a packaged distribution.
+        }
+        return null;
+    }
+
     public static void write(Path video, RenderSettings settings, Path target) throws IOException {
+        write(video, settings, target, distributionRoot());
+    }
+
+    static void write(Path video, RenderSettings settings, Path target, Path distributionRoot)
+            throws IOException {
+        Objects.requireNonNull(video, "video");
+        Objects.requireNonNull(settings, "settings");
+        Objects.requireNonNull(target, "target");
+
         boolean windows = isWindowsTarget(target);
+        Path normalizedTarget = target.toAbsolutePath().normalize();
+        String content;
+        if (distributionRoot != null) {
+            Path root = distributionRoot.toAbsolutePath().normalize();
+            Path scriptDir = normalizedTarget.getParent();
+            if (scriptDir == null || !scriptDir.startsWith(root)) {
+                throw new IllegalArgumentException("命令行脚本只能保存在分发包目录内：" + root);
+            }
+            content = buildDistributionScript(video, settings, scriptDir, root, windows);
+        } else {
+            content = buildDevelopmentScript(video, settings, windows);
+        }
+
+        Path parent = normalizedTarget.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Files.writeString(normalizedTarget, content, StandardCharsets.UTF_8);
+        if (!windows) {
+            try {
+                Files.setPosixFilePermissions(normalizedTarget, EnumSet.of(
+                        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+                        PosixFilePermission.OWNER_EXECUTE, PosixFilePermission.GROUP_READ,
+                        PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_READ,
+                        PosixFilePermission.OTHERS_EXECUTE));
+            } catch (UnsupportedOperationException | IOException ignored) {
+                // Non-POSIX filesystem: not fatal.
+            }
+        }
+    }
+
+    private static String buildDevelopmentScript(Path video, RenderSettings settings, boolean windows) {
         String javaExecutable = Paths.get(System.getProperty("java.home"), "bin",
                 windows ? "java.exe" : "java").toString();
         String classpath = buildClasspath();
@@ -59,7 +140,6 @@ public final class CommandScriptGenerator {
         args.add(video.toAbsolutePath().normalize().toString());
         args.addAll(RenderSettingsCodec.encode(settings));
 
-        String content;
         if (windows) {
             StringBuilder sb = new StringBuilder();
             sb.append("@echo off\r\n");
@@ -72,32 +152,65 @@ public final class CommandScriptGenerator {
                 sb.append(quoteWindows(args.get(i)));
             }
             sb.append("\r\nendlocal\r\n");
-            content = sb.toString();
-        } else {
-            StringBuilder sb = new StringBuilder();
-            sb.append("#!/bin/sh\nexec");
-            for (String arg : args) {
-                sb.append(' ').append(quotePosix(arg));
-            }
-            sb.append('\n');
-            content = sb.toString();
+            return sb.toString();
         }
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/bin/sh\nexec");
+        for (String arg : args) {
+            sb.append(' ').append(quotePosix(arg));
+        }
+        sb.append('\n');
+        return sb.toString();
+    }
 
-        if (target.getParent() != null) {
-            Files.createDirectories(target.getParent());
-        }
-        Files.writeString(target, content, StandardCharsets.UTF_8);
-        if (!windows) {
-            try {
-                Files.setPosixFilePermissions(target, EnumSet.of(
-                        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
-                        PosixFilePermission.OWNER_EXECUTE, PosixFilePermission.GROUP_READ,
-                        PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_READ,
-                        PosixFilePermission.OTHERS_EXECUTE));
-            } catch (UnsupportedOperationException | IOException ignored) {
-                // Non-POSIX filesystem: not fatal.
+    private static String buildDistributionScript(Path video, RenderSettings settings,
+            Path scriptDir, Path root, boolean windows) {
+        Path runtimeJava = root.resolve(RUNTIME_DIR).resolve("bin")
+                .resolve(windows ? "java.exe" : "java");
+        Path appDir = root.resolve(APP_DIR);
+
+        List<String> trailingArgs = new ArrayList<>();
+        trailingArgs.add(TerminalPlayer.class.getName());
+        trailingArgs.add(video.toAbsolutePath().normalize().toString());
+        trailingArgs.addAll(RenderSettingsCodec.encode(settings));
+
+        if (windows) {
+            String runtimeRel = toWindowsRelative(scriptDir.relativize(runtimeJava));
+            String appRel = toWindowsRelative(scriptDir.relativize(appDir));
+            StringBuilder sb = new StringBuilder();
+            sb.append("@echo off\r\n");
+            sb.append("setlocal\r\n");
+            sb.append("chcp 65001 >nul\r\n");
+            sb.append("\"%~dp0").append(runtimeRel).append('"');
+            sb.append(" \"--enable-native-access=ALL-UNNAMED\"");
+            sb.append(" \"-cp\" \"%~dp0").append(appRel).append("\\*\"");
+            for (String arg : trailingArgs) {
+                sb.append(' ').append(quoteWindows(arg));
             }
+            sb.append("\r\nendlocal\r\n");
+            return sb.toString();
         }
+        String runtimeRel = toPosixRelative(scriptDir.relativize(runtimeJava));
+        String appRel = toPosixRelative(scriptDir.relativize(appDir));
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/bin/sh\n");
+        sb.append("SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n");
+        sb.append("exec \"$SCRIPT_DIR/").append(runtimeRel).append('"');
+        sb.append(" '--enable-native-access=ALL-UNNAMED'");
+        sb.append(" '-cp' \"$SCRIPT_DIR/").append(appRel).append("/*\"");
+        for (String arg : trailingArgs) {
+            sb.append(' ').append(quotePosix(arg));
+        }
+        sb.append('\n');
+        return sb.toString();
+    }
+
+    private static String toWindowsRelative(Path relative) {
+        return relative.toString().replace('/', '\\');
+    }
+
+    private static String toPosixRelative(Path relative) {
+        return relative.toString().replace('\\', '/');
     }
 
     private static String quoteWindows(String value) {

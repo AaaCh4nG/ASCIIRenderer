@@ -204,7 +204,9 @@ public final class TerminalPlayer {
         char[] chars = frame.chars();
         int[] colors = frame.colors();
         StringBuilder out = new StringBuilder(visibleRows * (visibleCols + 16) + 24);
-        out.append(HOME).append(CLEAR_SCREEN);
+        // Do not clear the whole screen per frame: that causes visible flicker. Repaint in place
+        // with HOME, erase each row's tail, and erase rows left below the frame once per frame.
+        out.append(HOME);
         int lastColor = -1;
         for (int row = 0; row < visibleRows; row++) {
             int offset = row * columns;
@@ -231,12 +233,13 @@ public final class TerminalPlayer {
                 }
                 out.append(ch);
             }
-            out.append(RESET);
+            out.append(RESET).append("\u001b[K");
             if (row + 1 < visibleRows) {
                 out.append("\r\n");
             }
             lastColor = -1;
         }
+        out.append("\u001b[J");
         System.out.print(out);
         System.out.flush();
     }

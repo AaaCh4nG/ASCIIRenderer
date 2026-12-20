@@ -23,7 +23,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * ...), and the worker reports back through a {@link Listener}. Every callback carries the session
  * generation so the UI can discard events that belong to a video it has already replaced.</p>
  *
- * <p>The engine renders pictures only; audio tracks are ignored.</p>
+ * <p>The engine renders pictures and drives the audio track in parallel through
+ * {@link AudioPlayer}.</p>
  */
 public final class PlayerEngine implements AutoCloseable {
 
@@ -50,7 +51,7 @@ public final class PlayerEngine implements AutoCloseable {
     private interface Command {
     }
 
-    private record OpenCmd(long generation, Path path) implements Command {
+    private record OpenCmd(long generation, Path path, long startPositionUs) implements Command {
     }
 
     private record PlayCmd() implements Command {
@@ -83,6 +84,7 @@ public final class PlayerEngine implements AutoCloseable {
     private final AtomicLong nextGeneration = new AtomicLong();
     private final Thread thread;
     private final Java2DFrameConverter converter = new Java2DFrameConverter();
+    private final AudioPlayer audio = new AudioPlayer();
 
     private volatile State state = State.EMPTY;
     private volatile boolean closing;
@@ -125,9 +127,18 @@ public final class PlayerEngine implements AutoCloseable {
      * Starts opening {@code file} and returns the generation id that callbacks for it will carry.
      */
     public long open(Path file) {
+        return open(file, 0L);
+    }
+
+    /**
+     * Starts opening {@code file} at {@code startPositionMicros} and returns the generation id
+     * that callbacks for it will carry.
+     */
+    public long open(Path file, long startPositionMicros) {
         Objects.requireNonNull(file, "file");
         long gen = nextGeneration.incrementAndGet();
-        commands.add(new OpenCmd(gen, file.toAbsolutePath().normalize()));
+        commands.add(new OpenCmd(gen, file.toAbsolutePath().normalize(),
+                Math.max(0L, startPositionMicros)));
         return gen;
     }
 
@@ -159,6 +170,10 @@ public final class PlayerEngine implements AutoCloseable {
         loop.set(enabled);
     }
 
+    public void setVolume(float volume) {
+        audio.setVolume(volume);
+    }
+
     public boolean isLooping() {
         return loop.get();
     }
@@ -180,6 +195,7 @@ public final class PlayerEngine implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        audio.close();
     }
 
     // ------------------------------------------------------------------ worker loop
@@ -255,7 +271,7 @@ public final class PlayerEngine implements AutoCloseable {
 
     private boolean handle(Command command) {
         if (command instanceof OpenCmd open) {
-            handleOpen(open.generation(), open.path());
+            handleOpen(open.generation(), open.path(), open.startPositionUs());
         } else if (command instanceof SettingsCmd change) {
             handleSettings(change.settings());
         } else if (command instanceof PlayCmd) {
@@ -280,8 +296,9 @@ public final class PlayerEngine implements AutoCloseable {
 
     // ------------------------------------------------------------------ command handlers
 
-    private void handleOpen(long gen, Path path) {
+    private void handleOpen(long gen, Path path, long startPositionUs) {
         playing = false;
+        audio.setSource(path);
         controlEpoch++;
         closeGrabber();
         lastImage = null;
@@ -350,9 +367,19 @@ public final class PlayerEngine implements AutoCloseable {
             hasFrame = true;
             anchorNanos = System.nanoTime();
 
+            long start = Math.max(0L, startPositionUs);
+            if (durationUs > 0L) {
+                start = Math.min(start, Math.max(0L, durationUs - 1L));
+            }
+            if (start > 0L && !seekAndRender(start, false)) {
+                positionUs = 0L;
+                lastImage = image;
+                hasFrame = true;
+            }
+
             VideoInfo info = new VideoInfo(path, width, height, fps, durationUs);
             publishVideoLoaded(info);
-            publishFrame(AsciiConverter.convert(image, settings), positionUs);
+            publishFrame(AsciiConverter.convert(lastImage, settings), positionUs);
             setState(State.PAUSED);
         } catch (Throwable t) {
             if (candidate != null) {
@@ -367,6 +394,7 @@ public final class PlayerEngine implements AutoCloseable {
             hasFrame = false;
             durationUs = 0L;
             positionUs = 0L;
+            audio.setSource(null);
             reportError(friendlyOpenError(path, t));
             setState(State.ERROR);
         }
@@ -398,11 +426,13 @@ public final class PlayerEngine implements AutoCloseable {
             controlEpoch++;
             anchorNanos = System.nanoTime() - positionUs * 1000L;
             setState(State.PLAYING);
+            audio.play(positionUs);
         }
     }
 
     private void handlePause() {
         controlEpoch++;
+        audio.pause();
         if (playing) {
             playing = false;
             if (grabber != null) {
@@ -413,6 +443,7 @@ public final class PlayerEngine implements AutoCloseable {
 
     private void handleStop() {
         controlEpoch++;
+        audio.pause();
         if (grabber == null) {
             return;
         }
@@ -439,6 +470,11 @@ public final class PlayerEngine implements AutoCloseable {
             return;
         }
         anchorNanos = System.nanoTime() - positionUs * 1000L;
+        if (playing) {
+            audio.play(positionUs);
+        } else {
+            audio.pause();
+        }
         if (wasEnded) {
             setState(State.PAUSED);
         }
@@ -532,6 +568,7 @@ public final class PlayerEngine implements AutoCloseable {
             controlEpoch++;
             if (seekAndRender(0L)) {
                 anchorNanos = System.nanoTime() - positionUs * 1000L;
+                audio.play(0L);
                 return;
             }
         }
@@ -541,6 +578,7 @@ public final class PlayerEngine implements AutoCloseable {
     private void finishPlayback() {
         playing = false;
         controlEpoch++;
+        audio.pause();
         if (durationUs > 0L) {
             positionUs = durationUs;
         }
@@ -550,6 +588,7 @@ public final class PlayerEngine implements AutoCloseable {
     private void failPlayback(String message) {
         playing = false;
         controlEpoch++;
+        audio.pause();
         lastImage = null;
         hasFrame = false;
         closeGrabber();
@@ -564,6 +603,10 @@ public final class PlayerEngine implements AutoCloseable {
      * @return true if a frame was rendered
      */
     private boolean seekAndRender(long requestedUs) {
+        return seekAndRender(requestedUs, true);
+    }
+
+    private boolean seekAndRender(long requestedUs, boolean publish) {
         if (grabber == null) {
             return false;
         }
@@ -588,7 +631,9 @@ public final class PlayerEngine implements AutoCloseable {
             positionUs = ts;
             lastImage = image;
             hasFrame = true;
-            publishFrame(AsciiConverter.convert(image, settings), positionUs);
+            if (publish) {
+                publishFrame(AsciiConverter.convert(image, settings), positionUs);
+            }
             anchorNanos = System.nanoTime() - positionUs * 1000L;
             return true;
         } catch (Throwable t) {
