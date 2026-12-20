@@ -41,10 +41,15 @@ public final class TerminalPlayer {
     private static final String RESET = "\u001b[0m";
     private static final String HOME = "\u001b[H";
     private static final String CLEAR_SCREEN = "\u001b[2J";
-    private static final String MOUSE_ON = "\u001b[?1000h\u001b[?1006h";
-    private static final String MOUSE_OFF = "\u001b[?1006l\u001b[?1000l";
+    // Without this, terminals with alternate scroll mode (e.g. Windows Terminal) turn Ctrl+wheel
+    // into arrow keys instead of font zoom while the alternate screen buffer is active.
+    private static final String ALT_SCROLL_OFF = "\u001b[?1007l";
 
     private static final double ZOOM_STEP = 1.12;
+    private static final int MIN_FONT_HEIGHT = 8;
+    private static final int MAX_FONT_HEIGHT = 48;
+    private static final int CONSOLE_FONT_INFOEX_SIZE = 84;
+    private static final Object FONT_LOCK = new Object();
 
     private static final int ENABLE_MOUSE_INPUT = 0x0010;
     private static final int ENABLE_QUICK_EDIT_MODE = 0x0040;
@@ -63,9 +68,21 @@ public final class TerminalPlayer {
     private static MethodHandle winGetNumberOfConsoleInputEvents;
     private static MethodHandle winReadConsoleInput;
     private static MethodHandle winGetAsyncKeyState;
+    private static MethodHandle winGetConsoleWindow;
+    private static MethodHandle winGetClassName;
+    private static MethodHandle winGetCurrentConsoleFontEx;
+    private static MethodHandle winSetCurrentConsoleFontEx;
     private static MemorySegment winHandle;
     private static MemorySegment winHandleIn;
     private static MemorySegment winScratch;
+    private static MemorySegment winFontBase;
+    private static MemorySegment winFontWork;
+    private static int winFontBaseWidth;
+    private static int winFontBaseHeight;
+    private static int[] winFontZoomWidths = new int[0];
+    private static int[] winFontZoomHeights = new int[0];
+    private static int winFontZoomBaseIndex;
+    private static volatile boolean fontZoomModified;
     private static int savedInputMode = -1;
     private static volatile boolean inputRunning;
 
@@ -102,11 +119,16 @@ public final class TerminalPlayer {
 
         initWindowsConsole();
         enableWindowsAnsi();
-        boolean mouseInput = enableWindowsMouseInput();
+        // Zoom scales the console font (keeping the configured column count and detail) in the
+        // classic console host; Windows Terminal keeps its own native Ctrl+wheel font zoom.
+        boolean classicConsole = isClassicConsoleHost();
+        boolean fontZoom = classicConsole && initWindowsFontZoom();
+        boolean mouseInput = classicConsole && enableWindowsMouseInput();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             inputRunning = false;
+            restoreWindowsConsoleFont();
             restoreWindowsConsoleInput();
-            System.out.print(MOUSE_OFF + RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
+            System.out.print(RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
             System.out.flush();
         }));
 
@@ -142,14 +164,14 @@ public final class TerminalPlayer {
             }
         });
         holder[0] = engine;
-        ZoomController zoom = new ZoomController(renderSettings, engine);
+        ZoomController zoom = new ZoomController(renderSettings, engine, fontZoom);
         if (mouseInput) {
             startWindowsInputThread(zoom);
         }
         // Queued before open() so the very first rendered frame already uses these settings.
         engine.setSettings(renderSettings);
 
-        System.out.print(ALT_SCREEN_ON + (mouseInput ? MOUSE_ON : "") + CURSOR_HIDE + HOME + CLEAR_SCREEN);
+        System.out.print(ALT_SCREEN_ON + ALT_SCROLL_OFF + CURSOR_HIDE + HOME + CLEAR_SCREEN);
         System.out.flush();
         engine.open(video);
 
@@ -159,8 +181,9 @@ public final class TerminalPlayer {
             }
         }
         inputRunning = false;
+        restoreWindowsConsoleFont();
         restoreWindowsConsoleInput();
-        System.out.print(MOUSE_OFF + RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
+        System.out.print(RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
         System.out.flush();
         String error = errorMessage.get();
         if (error != null) {
@@ -277,6 +300,17 @@ public final class TerminalPlayer {
                     FunctionDescriptor.of(ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                             ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            winGetConsoleWindow = linker.downcallHandle(
+                    kernel32.find("GetConsoleWindow").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS));
+            winGetCurrentConsoleFontEx = linker.downcallHandle(
+                    kernel32.find("GetCurrentConsoleFontEx").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            winSetCurrentConsoleFontEx = linker.downcallHandle(
+                    kernel32.find("SetCurrentConsoleFontEx").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             winHandle = (MemorySegment) getStdHandle.invoke(-11);
             winHandleIn = (MemorySegment) getStdHandle.invoke(-10);
             winScratch = arena.allocate(64);
@@ -286,6 +320,10 @@ public final class TerminalPlayer {
                     winGetAsyncKeyState = linker.downcallHandle(
                             user32.find("GetAsyncKeyState").orElseThrow(),
                             FunctionDescriptor.of(ValueLayout.JAVA_SHORT, ValueLayout.JAVA_INT));
+                    winGetClassName = linker.downcallHandle(
+                            user32.find("GetClassNameW").orElseThrow(),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
                 }
             } catch (Throwable ignored) {
                 // Ctrl state from the mouse event record is still checked.
@@ -338,6 +376,144 @@ public final class TerminalPlayer {
             }
             savedInputMode = -1;
         }
+    }
+
+    /**
+     * True only when attached to the classic conhost window. Windows Terminal (ConPTY) handles
+     * Ctrl+wheel font zoom natively, so there the wheel is left untouched.
+     */
+    private static boolean isClassicConsoleHost() {
+        if (!IS_WINDOWS) {
+            return false;
+        }
+        String wtSession = System.getenv("WT_SESSION");
+        if (wtSession != null && !wtSession.isBlank()) {
+            return false;
+        }
+        if (winGetConsoleWindow == null || winGetClassName == null) {
+            return false;
+        }
+        try {
+            MemorySegment window = (MemorySegment) winGetConsoleWindow.invoke();
+            if (window == null || window.address() == 0) {
+                return false;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment buffer = arena.allocate(128);
+                int length = (int) winGetClassName.invoke(window, buffer, 64);
+                if (length <= 0) {
+                    return false;
+                }
+                StringBuilder name = new StringBuilder(length);
+                for (int i = 0; i < length; i++) {
+                    name.append((char) buffer.get(ValueLayout.JAVA_SHORT, i * 2L));
+                }
+                return "ConsoleWindowClass".equals(name.toString());
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean initWindowsFontZoom() {
+        if (winGetCurrentConsoleFontEx == null || winSetCurrentConsoleFontEx == null
+                || winHandle == null) {
+            return false;
+        }
+        try {
+            MemorySegment info = Arena.global().allocate(CONSOLE_FONT_INFOEX_SIZE);
+            info.set(ValueLayout.JAVA_INT, 0, CONSOLE_FONT_INFOEX_SIZE);
+            if ((int) winGetCurrentConsoleFontEx.invoke(winHandle, 0, info) == 0) {
+                return false;
+            }
+            int width = info.get(ValueLayout.JAVA_SHORT, 8);
+            int height = info.get(ValueLayout.JAVA_SHORT, 10);
+            if (width <= 0 || height <= 0) {
+                return false;
+            }
+            winFontBase = info;
+            winFontBaseWidth = width;
+            winFontBaseHeight = height;
+            winFontWork = Arena.global().allocate(CONSOLE_FONT_INFOEX_SIZE);
+            buildWindowsFontZoomTable();
+            return winFontZoomHeights.length > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void buildWindowsFontZoomTable() {
+        List<Integer> smaller = new ArrayList<>();
+        int height = winFontBaseHeight;
+        while (height > MIN_FONT_HEIGHT) {
+            int next = (int) Math.round(height / ZOOM_STEP);
+            if (next >= height) {
+                next = height - 1;
+            }
+            if (next < MIN_FONT_HEIGHT) {
+                next = MIN_FONT_HEIGHT;
+            }
+            smaller.add(next);
+            height = next;
+        }
+        List<Integer> larger = new ArrayList<>();
+        height = winFontBaseHeight;
+        while (height < MAX_FONT_HEIGHT) {
+            int next = (int) Math.round(height * ZOOM_STEP);
+            if (next <= height) {
+                next = height + 1;
+            }
+            if (next > MAX_FONT_HEIGHT) {
+                next = MAX_FONT_HEIGHT;
+            }
+            larger.add(next);
+            height = next;
+        }
+        int total = smaller.size() + 1 + larger.size();
+        int[] heights = new int[total];
+        int index = 0;
+        for (int i = smaller.size() - 1; i >= 0; i--) {
+            heights[index++] = smaller.get(i);
+        }
+        winFontZoomBaseIndex = index;
+        heights[index++] = winFontBaseHeight;
+        for (int value : larger) {
+            heights[index++] = value;
+        }
+        int[] widths = new int[total];
+        for (int i = 0; i < total; i++) {
+            widths[i] = Math.max(2, (int) Math.round(
+                    winFontBaseWidth * heights[i] / (double) winFontBaseHeight));
+        }
+        winFontZoomHeights = heights;
+        winFontZoomWidths = widths;
+    }
+
+    private static boolean applyWindowsFontZoom(int index) {
+        if (winFontBase == null || index < 0 || index >= winFontZoomHeights.length) {
+            return false;
+        }
+        synchronized (FONT_LOCK) {
+            try {
+                if (index == winFontZoomBaseIndex) {
+                    return (int) winSetCurrentConsoleFontEx.invoke(winHandle, 0, winFontBase) != 0;
+                }
+                MemorySegment.copy(winFontBase, 0, winFontWork, 0, CONSOLE_FONT_INFOEX_SIZE);
+                winFontWork.set(ValueLayout.JAVA_SHORT, 8, (short) winFontZoomWidths[index]);
+                winFontWork.set(ValueLayout.JAVA_SHORT, 10, (short) winFontZoomHeights[index]);
+                return (int) winSetCurrentConsoleFontEx.invoke(winHandle, 0, winFontWork) != 0;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static void restoreWindowsConsoleFont() {
+        if (winFontBase == null || !fontZoomModified) {
+            return;
+        }
+        applyWindowsFontZoom(winFontZoomBaseIndex);
+        fontZoomModified = false;
     }
 
     private static void startWindowsInputThread(ZoomController zoom) {
@@ -470,21 +646,26 @@ public final class TerminalPlayer {
     }
 
     /**
-     * Ctrl+wheel zoom (plus {@code +}/{@code -}/{@code 0} keys) re-renders the video with a
-     * different column count while keeping every other render setting unchanged.
+     * Ctrl+wheel zoom (plus {@code +}/{@code -}/{@code 0} keys). In the classic console host it
+     * scales the console font so characters grow/shrink while the configured column count and
+     * detail stay the same; if font scaling is unavailable it falls back to changing the column
+     * count.
      */
     private static final class ZoomController {
 
         private final RenderSettings base;
         private final PlayerEngine engine;
+        private final boolean fontZoom;
         private final Object lock = new Object();
         private int zoomIndex;
         private double pendingNotches;
         private int currentColumns;
 
-        ZoomController(RenderSettings base, PlayerEngine engine) {
+        ZoomController(RenderSettings base, PlayerEngine engine, boolean fontZoom) {
             this.base = base;
             this.engine = engine;
+            this.fontZoom = fontZoom;
+            this.zoomIndex = fontZoom ? winFontZoomBaseIndex : 0;
             this.currentColumns = base.columns();
         }
 
@@ -513,6 +694,10 @@ public final class TerminalPlayer {
             if (steps == 0) {
                 return;
             }
+            if (fontZoom) {
+                zoomFontStepsLocked(steps);
+                return;
+            }
             int targetIndex = zoomIndex + steps;
             int columns = columnsFor(targetIndex);
             if (columns == currentColumns && targetIndex != zoomIndex) {
@@ -526,9 +711,37 @@ public final class TerminalPlayer {
             }
         }
 
+        private void zoomFontStepsLocked(int steps) {
+            if (winFontZoomHeights.length == 0) {
+                return;
+            }
+            int target = zoomIndex + steps;
+            if (target < 0) {
+                target = 0;
+            } else if (target >= winFontZoomHeights.length) {
+                target = winFontZoomHeights.length - 1;
+            }
+            if (target == zoomIndex) {
+                return;
+            }
+            if (!applyWindowsFontZoom(target)) {
+                return;
+            }
+            zoomIndex = target;
+            fontZoomModified = target != winFontZoomBaseIndex;
+        }
+
         void reset() {
             synchronized (lock) {
                 pendingNotches = 0.0;
+                if (fontZoom) {
+                    if (zoomIndex != winFontZoomBaseIndex || fontZoomModified) {
+                        applyWindowsFontZoom(winFontZoomBaseIndex);
+                        zoomIndex = winFontZoomBaseIndex;
+                        fontZoomModified = false;
+                    }
+                    return;
+                }
                 zoomIndex = 0;
                 if (currentColumns != base.columns()) {
                     currentColumns = base.columns();
