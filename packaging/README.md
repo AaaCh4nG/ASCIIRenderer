@@ -1,6 +1,6 @@
 # Windows 打包
 
-该目录包含 Windows 可分发版本的构建脚本（图标 `asciirenderer.ico` 如存在则自动使用）。
+该目录包含 Windows 可分发版本的构建脚本，打包时使用本目录下的程序图标 `ico.ico`（便携版 exe、安装程序以及应用窗口 / 任务栏图标统一使用该图标）。
 
 `package-windows.ps1` 是兼容 Windows PowerShell 5.1 的 ASCII 启动器。
 实际打包逻辑位于 `package-windows.core.ps1`，启动器会显式按 UTF-8
@@ -63,5 +63,6 @@ Maven 构建直接打包：
 6. 使用 `jpackage` 调用 WiX 生成可安装 EXE。
 7. 清理系统临时目录中的中间运行时，不在项目中保留完整 JDK。
 
-应用内生成的命令行播放脚本会以相对路径引用 `app/` 中的 jar 与
-`runtime/bin/java.exe`，并且只能保存在分发包目录内。
+应用内生成的命令行播放脚本会在脚本旁生成同名 `.ascr` 逐帧录制文件，并以相对路径
+引用 `app/` 中的 jar 与 `runtime/bin/java.exe`；脚本与 `.ascr` 都只能保存在分发包
+目录内，移动或复制时需要一起携带。

@@ -18,8 +18,9 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Writes an executable script that launches {@link TerminalPlayer} with a fixed video file and
- * render-settings snapshot. Windows targets get a {@code .bat} file, other targets a {@code .sh}.
+ * Writes an executable script that launches {@link TerminalPlayer} to replay a pre-rendered
+ * {@code .ascr} recording, or (legacy) a fixed video file with a render-settings snapshot.
+ * Windows targets get a {@code .bat} file, other targets a {@code .sh}.
  *
  * <p>When the application runs from a packaged distribution (the app jar lives in
  * {@code <root>/app} next to {@code <root>/runtime}), the script references the bundled runtime
@@ -84,6 +85,18 @@ public final class CommandScriptGenerator {
         return null;
     }
 
+    public static Path recordingPathFor(Path scriptTarget) {
+        Objects.requireNonNull(scriptTarget, "scriptTarget");
+        Path normalized = scriptTarget.toAbsolutePath().normalize();
+        String name = normalized.getFileName() == null ? "" : normalized.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        Path parent = normalized.getParent();
+        return parent == null
+                ? Path.of(base + AsciiRecording.EXTENSION)
+                : parent.resolve(base + AsciiRecording.EXTENSION);
+    }
+
     public static void write(Path video, RenderSettings settings, Path target) throws IOException {
         write(video, settings, target, distributionRoot());
     }
@@ -107,7 +120,44 @@ public final class CommandScriptGenerator {
         } else {
             content = buildDevelopmentScript(video, settings, windows);
         }
+        writeScriptFile(normalizedTarget, content, windows);
+    }
 
+    /**
+     * Writes a script that plays a pre-rendered recording file instead of decoding the source
+     * video. The recording must live next to the script (or elsewhere inside the distribution
+     * root) so the pair can be moved together.
+     */
+    public static void writeRecording(Path recording, Path target) throws IOException {
+        writeRecording(recording, target, distributionRoot());
+    }
+
+    static void writeRecording(Path recording, Path target, Path distributionRoot) throws IOException {
+        Objects.requireNonNull(recording, "recording");
+        Objects.requireNonNull(target, "target");
+
+        boolean windows = isWindowsTarget(target);
+        Path normalizedTarget = target.toAbsolutePath().normalize();
+        Path normalizedRecording = recording.toAbsolutePath().normalize();
+        String content;
+        if (distributionRoot != null) {
+            Path root = distributionRoot.toAbsolutePath().normalize();
+            Path scriptDir = normalizedTarget.getParent();
+            if (scriptDir == null || !scriptDir.startsWith(root)) {
+                throw new IllegalArgumentException("命令行脚本只能保存在分发包目录内：" + root);
+            }
+            if (!normalizedRecording.startsWith(root)) {
+                throw new IllegalArgumentException("录制数据文件必须保存在分发包目录内：" + root);
+            }
+            content = buildRecordingDistributionScript(normalizedRecording, scriptDir, root, windows);
+        } else {
+            content = buildRecordingDevelopmentScript(normalizedRecording, windows);
+        }
+        writeScriptFile(normalizedTarget, content, windows);
+    }
+
+    private static void writeScriptFile(Path normalizedTarget, String content, boolean windows)
+            throws IOException {
         Path parent = normalizedTarget.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -126,20 +176,55 @@ public final class CommandScriptGenerator {
         }
     }
 
-    private static String buildDevelopmentScript(Path video, RenderSettings settings, boolean windows) {
-        String javaExecutable = Paths.get(System.getProperty("java.home"), "bin",
-                windows ? "java.exe" : "java").toString();
-        String classpath = buildClasspath();
-
+    private static String buildRecordingDevelopmentScript(Path recording, boolean windows) {
         List<String> args = new ArrayList<>();
-        args.add(javaExecutable);
+        args.add(Paths.get(System.getProperty("java.home"), "bin",
+                windows ? "java.exe" : "java").toString());
         args.add("--enable-native-access=ALL-UNNAMED");
         args.add("-cp");
-        args.add(classpath);
+        args.add(buildClasspath());
         args.add(TerminalPlayer.class.getName());
-        args.add(video.toAbsolutePath().normalize().toString());
-        args.addAll(RenderSettingsCodec.encode(settings));
+        args.add(recording.toString());
+        return formatCommandScript(args, windows);
+    }
 
+    private static String buildRecordingDistributionScript(Path recording, Path scriptDir,
+            Path root, boolean windows) {
+        Path runtimeJava = root.resolve(RUNTIME_DIR).resolve("bin")
+                .resolve(windows ? "java.exe" : "java");
+        Path appDir = root.resolve(APP_DIR);
+        if (windows) {
+            String runtimeRel = toWindowsRelative(scriptDir.relativize(runtimeJava));
+            String appRel = toWindowsRelative(scriptDir.relativize(appDir));
+            String recordingRel = toWindowsRelative(scriptDir.relativize(recording));
+            StringBuilder sb = new StringBuilder();
+            sb.append("@echo off\r\n");
+            sb.append("setlocal\r\n");
+            sb.append("chcp 65001 >nul\r\n");
+            sb.append("\"%~dp0").append(runtimeRel).append('"');
+            sb.append(" \"--enable-native-access=ALL-UNNAMED\"");
+            sb.append(" \"-cp\" \"%~dp0").append(appRel).append("\\*\"");
+            sb.append(' ').append(quoteWindows(TerminalPlayer.class.getName()));
+            sb.append(' ').append(quoteWindowsDp0Relative(recordingRel));
+            sb.append("\r\nendlocal\r\n");
+            return sb.toString();
+        }
+        String runtimeRel = toPosixRelative(scriptDir.relativize(runtimeJava));
+        String appRel = toPosixRelative(scriptDir.relativize(appDir));
+        String recordingRel = toPosixRelative(scriptDir.relativize(recording));
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/bin/sh\n");
+        sb.append("SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n");
+        sb.append("exec \"$SCRIPT_DIR/").append(runtimeRel).append('"');
+        sb.append(" '--enable-native-access=ALL-UNNAMED'");
+        sb.append(" '-cp' \"$SCRIPT_DIR/").append(appRel).append("/*\"");
+        sb.append(' ').append(quotePosix(TerminalPlayer.class.getName()));
+        sb.append(' ').append(quotePosixScriptDirRelative(recordingRel));
+        sb.append('\n');
+        return sb.toString();
+    }
+
+    private static String formatCommandScript(List<String> args, boolean windows) {
         if (windows) {
             StringBuilder sb = new StringBuilder();
             sb.append("@echo off\r\n");
@@ -161,6 +246,19 @@ public final class CommandScriptGenerator {
         }
         sb.append('\n');
         return sb.toString();
+    }
+
+    private static String buildDevelopmentScript(Path video, RenderSettings settings, boolean windows) {
+        List<String> args = new ArrayList<>();
+        args.add(Paths.get(System.getProperty("java.home"), "bin",
+                windows ? "java.exe" : "java").toString());
+        args.add("--enable-native-access=ALL-UNNAMED");
+        args.add("-cp");
+        args.add(buildClasspath());
+        args.add(TerminalPlayer.class.getName());
+        args.add(video.toAbsolutePath().normalize().toString());
+        args.addAll(RenderSettingsCodec.encode(settings));
+        return formatCommandScript(args, windows);
     }
 
     private static String buildDistributionScript(Path video, RenderSettings settings,
@@ -215,6 +313,19 @@ public final class CommandScriptGenerator {
 
     private static String quoteWindows(String value) {
         return "\"" + value.replace("%", "%%") + "\"";
+    }
+
+    private static String quoteWindowsDp0Relative(String relative) {
+        return "\"%~dp0" + relative.replace("%", "%%") + "\"";
+    }
+
+    private static String quotePosixScriptDirRelative(String relative) {
+        String escaped = relative
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("$", "\\$")
+                .replace("`", "\\`");
+        return "\"$SCRIPT_DIR/" + escaped + "\"";
     }
 
     private static String quotePosix(String value) {

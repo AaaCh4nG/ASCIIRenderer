@@ -2,11 +2,13 @@ package top.aaachang.asciirenderer.cli;
 
 import org.bytedeco.ffmpeg.global.avutil;
 import top.aaachang.asciirenderer.core.AsciiFrame;
+import top.aaachang.asciirenderer.core.AsciiRecording;
 import top.aaachang.asciirenderer.core.PlayerEngine;
 import top.aaachang.asciirenderer.core.RenderSettings;
 import top.aaachang.asciirenderer.core.RenderSettingsCodec;
 import top.aaachang.asciirenderer.core.VideoInfo;
 
+import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -26,8 +28,9 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Headless terminal player used by the scripts generated from the desktop app.
  *
- * <p>Usage: {@code TerminalPlayer <video-file> [key=value ...]}; the key/value tokens are produced
- * by {@link RenderSettingsCodec}.</p>
+ * <p>Usage: {@code TerminalPlayer <video-file|recording.ascr> [key=value ...]}. A recording file
+ * stores the already-rendered frames and plays without the source video; key/value tokens are
+ * only used for the legacy video-file mode.</p>
  */
 public final class TerminalPlayer {
 
@@ -93,28 +96,30 @@ public final class TerminalPlayer {
         // FFmpeg's native diagnostics would otherwise be printed over the rendered picture.
         avutil.av_log_set_level(avutil.AV_LOG_QUIET);
         if (args.length < 1 || args[0] == null || args[0].isBlank()) {
-            System.err.println("用法: TerminalPlayer <video-file> [key=value ...]");
+            System.err.println("用法: TerminalPlayer <video-file|recording.ascr> [key=value ...]");
             System.exit(2);
             return;
         }
-        Path video = Paths.get(args[0]);
-        if (!Files.isRegularFile(video)) {
-            System.err.println("找不到视频文件：" + video);
+        Path input = Paths.get(args[0]);
+        if (!Files.isRegularFile(input)) {
+            System.err.println("找不到视频或录制文件：" + input);
             System.exit(1);
             return;
         }
-
-        RenderSettings renderSettings;
-        try {
-            List<String> tokens = new ArrayList<>();
-            for (int i = 1; i < args.length; i++) {
-                tokens.add(args[i]);
+        boolean recording = AsciiRecording.isRecordingFile(input);
+        RenderSettings renderSettings = RenderSettings.defaults();
+        if (!recording) {
+            try {
+                List<String> tokens = new ArrayList<>();
+                for (int i = 1; i < args.length; i++) {
+                    tokens.add(args[i]);
+                }
+                renderSettings = RenderSettingsCodec.decode(tokens);
+            } catch (RuntimeException e) {
+                System.err.println("无效的画面设置参数：" + e.getMessage());
+                System.exit(2);
+                return;
             }
-            renderSettings = RenderSettingsCodec.decode(tokens);
-        } catch (RuntimeException e) {
-            System.err.println("无效的画面设置参数：" + e.getMessage());
-            System.exit(2);
-            return;
         }
 
         initWindowsConsole();
@@ -132,6 +137,31 @@ public final class TerminalPlayer {
             System.out.flush();
         }));
 
+        System.out.print(ALT_SCREEN_ON + ALT_SCROLL_OFF + CURSOR_HIDE + HOME + CLEAR_SCREEN);
+        System.out.flush();
+
+        String error = null;
+        try {
+            error = recording
+                    ? playRecording(input, fontZoom, mouseInput)
+                    : playVideo(input, renderSettings, fontZoom, mouseInput);
+        } catch (Throwable t) {
+            error = t.getMessage() == null ? t.toString() : t.getMessage();
+        } finally {
+            inputRunning = false;
+            restoreWindowsConsoleFont();
+            restoreWindowsConsoleInput();
+            System.out.print(RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
+            System.out.flush();
+        }
+        if (error != null) {
+            System.err.println(error);
+        }
+        System.exit(error != null ? 1 : 0);
+    }
+
+    private static String playVideo(Path video, RenderSettings renderSettings,
+            boolean fontZoom, boolean mouseInput) throws Exception {
         Object doneLock = new Object();
         AtomicBoolean done = new AtomicBoolean(false);
         AtomicReference<String> errorMessage = new AtomicReference<>();
@@ -170,27 +200,66 @@ public final class TerminalPlayer {
         }
         // Queued before open() so the very first rendered frame already uses these settings.
         engine.setSettings(renderSettings);
-
-        System.out.print(ALT_SCREEN_ON + ALT_SCROLL_OFF + CURSOR_HIDE + HOME + CLEAR_SCREEN);
-        System.out.flush();
-        engine.open(video);
-
-        synchronized (doneLock) {
-            while (!done.get()) {
-                doneLock.wait();
+        try {
+            engine.open(video);
+            synchronized (doneLock) {
+                while (!done.get()) {
+                    doneLock.wait();
+                }
             }
+        } finally {
+            engine.close();
         }
-        inputRunning = false;
-        restoreWindowsConsoleFont();
-        restoreWindowsConsoleInput();
-        System.out.print(RESET + CURSOR_SHOW + ALT_SCREEN_OFF);
-        System.out.flush();
-        String error = errorMessage.get();
-        if (error != null) {
-            System.err.println(error);
+        return errorMessage.get();
+    }
+
+    private static String playRecording(Path recording, boolean fontZoom, boolean mouseInput)
+            throws Exception {
+        try (AsciiRecording.Reader reader = new AsciiRecording.Reader(recording)) {
+            AsciiRecording.Header header = reader.header();
+            RenderSettings base = RenderSettings.defaults()
+                    .withColumns(header.columns())
+                    .withCharAspect(header.charAspect());
+            ZoomController zoom = new ZoomController(base, null, fontZoom);
+            if (mouseInput) {
+                startWindowsInputThread(zoom);
+            }
+            long startNanos = System.nanoTime();
+            long frameCount = 0;
+            while (reader.next()) {
+                long targetNanos = startNanos + reader.timestampUs() * 1000L;
+                sleepUntil(targetNanos);
+                printFrame(reader.frame());
+                frameCount++;
+            }
+            if (frameCount == 0) {
+                return "录制文件为空";
+            }
+            sleepNanos(Math.min(2_000_000_000L, header.frameDurationUs() * 1000L));
+            return null;
+        } catch (IOException ex) {
+            String message = ex.getMessage();
+            return "读取录制文件失败：" + (message == null ? ex.toString() : message);
         }
-        engine.close();
-        System.exit(error != null ? 1 : 0);
+    }
+
+    private static void sleepUntil(long targetNanos) throws InterruptedException {
+        while (true) {
+            long remaining = targetNanos - System.nanoTime();
+            if (remaining <= 0L) {
+                return;
+            }
+            sleepNanos(remaining);
+        }
+    }
+
+    private static void sleepNanos(long nanos) throws InterruptedException {
+        if (nanos <= 0L) {
+            return;
+        }
+        long millis = nanos / 1_000_000L;
+        int remainder = (int) (nanos % 1_000_000L);
+        Thread.sleep(millis, remainder);
     }
 
     private static void printFrame(AsciiFrame frame) {
@@ -701,6 +770,9 @@ public final class TerminalPlayer {
                 zoomFontStepsLocked(steps);
                 return;
             }
+            if (engine == null) {
+                return;
+            }
             int targetIndex = zoomIndex + steps;
             int columns = columnsFor(targetIndex);
             if (columns == currentColumns && targetIndex != zoomIndex) {
@@ -743,6 +815,9 @@ public final class TerminalPlayer {
                         zoomIndex = winFontZoomBaseIndex;
                         fontZoomModified = false;
                     }
+                    return;
+                }
+                if (engine == null) {
                     return;
                 }
                 zoomIndex = 0;

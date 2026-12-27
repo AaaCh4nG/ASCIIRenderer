@@ -1,6 +1,7 @@
 package top.aaachang.asciirenderer.ui;
 
 import top.aaachang.asciirenderer.core.AsciiFrame;
+import top.aaachang.asciirenderer.core.AsciiRecordingExporter;
 import top.aaachang.asciirenderer.core.AsciiVideoExporter;
 import top.aaachang.asciirenderer.core.CharsetPreset;
 import top.aaachang.asciirenderer.core.CommandScriptGenerator;
@@ -11,6 +12,7 @@ import top.aaachang.asciirenderer.core.PlayerEngine;
 import top.aaachang.asciirenderer.core.RenderSettings;
 import top.aaachang.asciirenderer.core.VideoInfo;
 
+import javax.imageio.ImageIO;
 import javax.swing.AbstractAction;
 import javax.swing.ActionMap;
 import javax.swing.BorderFactory;
@@ -52,6 +54,7 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
+import java.awt.Image;
 import java.awt.Insets;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
@@ -64,8 +67,11 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -166,7 +172,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         int initialHeight = Math.min(880, Math.max(740, usable.height - 80));
         setSize(initialWidth, initialHeight);
         setLocationRelativeTo(null);
-        setIconImage(createAppIcon());
+        setIconImages(createAppIcons());
         getContentPane().setBackground(Theme.BG);
 
         engine = new PlayerEngine(this);
@@ -299,7 +305,7 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         exportButton.addActionListener(e -> chooseExportVideo());
 
         scriptButton = neutralButton("生成脚本", 92);
-        scriptButton.setToolTipText("生成可在命令行终端中播放当前视频的可执行脚本");
+        scriptButton.setToolTipText("逐帧录制当前 ASCII 动画并生成不依赖原视频的命令行播放脚本");
         scriptButton.setEnabled(false);
         scriptButton.addActionListener(e -> chooseCommandScript());
 
@@ -1463,14 +1469,19 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         if (!confirmOverwrite(target)) {
             return;
         }
+        Path recordingTarget = CommandScriptGenerator.recordingPathFor(target);
+        if (Files.exists(recordingTarget) && !confirmOverwrite(recordingTarget)) {
+            return;
+        }
         Path parent = target.getParent();
         if (parent != null) {
             lastDirectory = parent.toFile();
         }
-        startScriptGeneration(currentInfo.path(), target, currentRenderSettings());
+        startScriptGeneration(currentInfo.path(), target, recordingTarget, currentRenderSettings());
     }
 
-    private void startScriptGeneration(Path video, Path target, RenderSettings settings) {
+    private void startScriptGeneration(Path video, Path scriptTarget, Path recordingTarget,
+            RenderSettings settings) {
         JDialog dialog = new JDialog(this, "生成命令行脚本", true);
         dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         dialog.setResizable(false);
@@ -1479,11 +1490,11 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         content.setBackground(Theme.SIDEBAR);
         content.setBorder(BorderFactory.createEmptyBorder(20, 24, 16, 24));
 
-        JLabel status = new JLabel("正在生成命令行脚本…");
+        JLabel status = new JLabel("正在逐帧渲染并录制 ASCII 动画…");
         status.setFont(Theme.ui(13, Font.BOLD));
         status.setForeground(Theme.TEXT);
 
-        JProgressBar bar = new JProgressBar(0, 100);
+        JProgressBar bar = new JProgressBar(0, 1000);
         bar.setValue(0);
         bar.setStringPainted(true);
         bar.setString("0%");
@@ -1491,28 +1502,60 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         bar.setBackground(Theme.PANEL_ALT);
         bar.setFont(Theme.mono(11, Font.BOLD));
 
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        PillButton cancelButton = neutralButton("取消", 76);
+        cancelButton.setPreferredSize(new Dimension(76, 32));
+        cancelButton.addActionListener(e -> {
+            cancelled.set(true);
+            cancelButton.setEnabled(false);
+            status.setText("正在取消…");
+        });
+        JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        bottom.setOpaque(false);
+        bottom.add(cancelButton);
+
         content.add(status, BorderLayout.NORTH);
         content.add(bar, BorderLayout.CENTER);
+        content.add(bottom, BorderLayout.SOUTH);
         dialog.setContentPane(content);
-        dialog.setSize(360, 130);
+        dialog.setSize(380, 150);
         dialog.setLocationRelativeTo(this);
 
         SwingWorker<Boolean, Integer> worker = new SwingWorker<>() {
             @Override
             protected Boolean doInBackground() throws Exception {
-                publish(20);
-                Thread.sleep(120);
-                publish(60);
-                CommandScriptGenerator.write(video, settings, target);
-                publish(100);
-                return true;
+                Path tempRecording = recordingTarget.resolveSibling(
+                        recordingTarget.getFileName() + ".tmp");
+                Files.deleteIfExists(tempRecording);
+                try {
+                    boolean ok = AsciiRecordingExporter.record(video, tempRecording, settings,
+                            progress -> publish((int) Math.round(progress * 1000.0)),
+                            cancelled::get);
+                    if (!ok) {
+                        return false;
+                    }
+                    Files.move(tempRecording, recordingTarget, StandardCopyOption.REPLACE_EXISTING);
+                    CommandScriptGenerator.writeRecording(recordingTarget, scriptTarget);
+                    publish(1000);
+                    return true;
+                } finally {
+                    Files.deleteIfExists(tempRecording);
+                }
             }
 
             @Override
             protected void process(java.util.List<Integer> chunks) {
                 int value = chunks.get(chunks.size() - 1);
+                if (value < 0) {
+                    bar.setIndeterminate(true);
+                    bar.setString("处理中…");
+                    return;
+                }
+                if (bar.isIndeterminate()) {
+                    bar.setIndeterminate(false);
+                }
                 bar.setValue(value);
-                bar.setString(value + "%");
+                bar.setString((value / 10) + "%");
             }
 
             @Override
@@ -1521,10 +1564,18 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
                 String message;
                 int messageType;
                 try {
-                    get();
-                    message = "已生成命令行脚本：\n" + target.toAbsolutePath().normalize()
-                            + "\n\n执行该文件即可在终端中以 ASCII 字符播放当前视频。";
-                    messageType = JOptionPane.INFORMATION_MESSAGE;
+                    boolean ok = get();
+                    if (ok) {
+                        long size = Files.exists(recordingTarget) ? Files.size(recordingTarget) : 0L;
+                        message = "已生成命令行脚本：\n" + scriptTarget.toAbsolutePath().normalize()
+                                + "\n\n已录制帧数据：" + recordingTarget.toAbsolutePath().normalize()
+                                + "\n（" + formatFileSize(size) + "）"
+                                + "\n\n执行脚本即可在终端中播放，不再需要原视频文件；请将 .ascr 数据文件与脚本一起保留。";
+                        messageType = JOptionPane.INFORMATION_MESSAGE;
+                    } else {
+                        message = "已取消生成。";
+                        messageType = JOptionPane.INFORMATION_MESSAGE;
+                    }
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                     message = "生成脚本失败：" + describeError(cause);
@@ -1538,6 +1589,16 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         };
         worker.execute();
         dialog.setVisible(true);
+    }
+
+    private static String formatFileSize(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        if (bytes >= 1024L) {
+            return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        }
+        return bytes + " B";
     }
 
     private void showAbout() {
@@ -1789,7 +1850,28 @@ public final class MainFrame extends JFrame implements PlayerEngine.Listener {
         return name == null ? path.toString() : name.toString();
     }
 
-    private static BufferedImage createAppIcon() {
+    private static List<Image> createAppIcons() {
+        List<Image> icons = new ArrayList<>();
+        for (int size : new int[]{16, 24, 32, 48, 64, 128, 256}) {
+            try (InputStream in = MainFrame.class.getResourceAsStream("/icons/app-" + size + ".png")) {
+                if (in == null) {
+                    continue;
+                }
+                BufferedImage image = ImageIO.read(in);
+                if (image != null) {
+                    icons.add(image);
+                }
+            } catch (IOException ignored) {
+                // Fall back to the drawn icon if a bundled resource cannot be read.
+            }
+        }
+        if (icons.isEmpty()) {
+            icons.add(createFallbackAppIcon());
+        }
+        return icons;
+    }
+
+    private static BufferedImage createFallbackAppIcon() {
         BufferedImage image = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = image.createGraphics();
         try {

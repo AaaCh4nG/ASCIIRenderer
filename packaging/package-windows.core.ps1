@@ -95,7 +95,10 @@ if (-not (Test-Path -LiteralPath $LibDir)) {
     throw "未找到依赖目录：$LibDir。请先执行 mvn package 生成 jar 与运行时依赖。"
 }
 $LibDir = (Resolve-Path -LiteralPath $LibDir).Path
-$iconPath = Join-Path $PSScriptRoot "asciirenderer.ico"
+$iconPath = Join-Path $PSScriptRoot "ico.ico"
+if (-not (Test-Path -LiteralPath $iconPath)) {
+    throw "未找到程序图标：$iconPath"
+}
 
 $jlink = Join-Path $JdkHome "bin\jlink.exe"
 $jpackage = Join-Path $JdkHome "bin\jpackage.exe"
